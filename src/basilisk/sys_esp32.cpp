@@ -159,6 +159,9 @@ uint32_t Sys_last_write_ms(void)
 void SysInit(void)
 {
     init_sd_card();
+#ifdef TAB5_NATIVE_GUEST_IMAGE
+    NativeGuestImage::preallocateTransferBuffer();
+#endif
     Serial.println("[SYS] Direct I/O mode (no caching)");
 }
 

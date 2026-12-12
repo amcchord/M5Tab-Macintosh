@@ -78,14 +78,22 @@ bool PreallocateCPUHotData(void)
 	#ifdef ARDUINO
 		// Allocate 256KB opcode table early.
 		if (cpufunctbl == NULL) {
+			constexpr size_t kTableBytes = 65536 * sizeof(cpuop_func *);
+			// Keep at least 192KB of internal SRAM free for FreeRTOS stacks,
+			// USB Host, Wi-Fi/SDIO, and SDMMC DMA bounce buffers; otherwise
+			// sdmmc_read_sectors fails with ESP_ERR_NO_MEM (0x101) under load.
+			constexpr size_t kMinInternalSramReserve = 192 * 1024;
 			size_t free_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
 			size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
 			write_log("cpufunctbl prealloc: need 256KB, internal SRAM has %d bytes free (largest: %d)\n",
 			          free_before, largest_block);
 
-			if (!CPU_FORCE_PSRAM_DISPATCH) {
+			const bool allow_internal = !CPU_FORCE_PSRAM_DISPATCH &&
+			                            free_before >= kTableBytes + kMinInternalSramReserve &&
+			                            largest_block >= kTableBytes;
+			if (allow_internal) {
 				cpufunctbl = (cpuop_func **)heap_caps_malloc(
-					65536 * sizeof(cpuop_func *),
+					kTableBytes,
 					MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT
 				);
 				if (cpufunctbl != NULL) {
@@ -95,7 +103,7 @@ bool PreallocateCPUHotData(void)
 				}
 
 				cpufunctbl = (cpuop_func **)heap_caps_malloc(
-					65536 * sizeof(cpuop_func *),
+					kTableBytes,
 					MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
 				);
 				if (cpufunctbl != NULL) {
@@ -106,7 +114,7 @@ bool PreallocateCPUHotData(void)
 			}
 
 			cpufunctbl = (cpuop_func **)heap_caps_malloc(
-				65536 * sizeof(cpuop_func *),
+				kTableBytes,
 				MALLOC_CAP_SPIRAM
 			);
 			if (cpufunctbl == NULL) {
@@ -116,6 +124,8 @@ bool PreallocateCPUHotData(void)
 			cpufunctbl_in_spiram = true;
 			if (CPU_FORCE_PSRAM_DISPATCH) {
 				write_log("Preallocated cpufunctbl (256KB) in PSRAM (forced)\n");
+			} else if (!allow_internal) {
+				write_log("Preallocated cpufunctbl (256KB) in PSRAM (preserving internal DMA SRAM)\n");
 			} else {
 				write_log("Preallocated cpufunctbl (256KB) in PSRAM (fallback)\n");
 			}
