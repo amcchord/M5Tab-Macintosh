@@ -132,6 +132,20 @@ public:
         if (fd < 0) fallback.close();
         else { ::close(fd); fd = -1; }
     }
+    static void preallocateTransferBuffer() {
+        if (!nativeMounted()) return;
+        if (packetBusy.test_and_set(std::memory_order_acquire)) return;
+        while (!packet && packetSize >= 4096) {
+#ifdef DISK_IMAGE_HOST_TEST
+            packet = static_cast<uint8_t *>(std::aligned_alloc(alignment, packetSize));
+#else
+            packet = static_cast<uint8_t *>(heap_caps_aligned_alloc(alignment, packetSize,
+                        MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+#endif
+            if (!packet) packetSize /= 2;
+        }
+        packetBusy.clear(std::memory_order_release);
+    }
     static void releaseTransferBuffer() {
         if (packetBusy.test_and_set(std::memory_order_acquire)) return;
         free(packet);

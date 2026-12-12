@@ -965,28 +965,30 @@ void memory_init(void)
 	// This is accessed on EVERY memory operation (multiple times per instruction)
 	// Gets PRIORITY for internal SRAM since it's the hottest path
 	if (mem_banks == NULL) {
-		// Report available internal SRAM before allocation
+		constexpr size_t kBanksBytes = 65536 * sizeof(addrbank *);
+		// Preserve internal SRAM for DMA (SDMMC, USB Host, Wi-Fi/SDIO).
+		// Hot RAM, ROM, and framebuffer accesses bypass mem_banks via inline/thunk paths.
+		constexpr size_t kMinInternalSramReserve = 192 * 1024;
 		size_t free_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
 		size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
 		write_log("mem_banks allocation: need 256KB, internal SRAM has %d bytes free (largest: %d)\n",
 		          free_before, largest_block);
-		
-		// Prefer internal 32-bit memory for pointer-table lookups in the hot path.
-		mem_banks = (addrbank **)heap_caps_malloc(
-			65536 * sizeof(addrbank *),
-			MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT
-		);
+
+		if (free_before >= kBanksBytes + kMinInternalSramReserve && largest_block >= kBanksBytes) {
+			mem_banks = (addrbank **)heap_caps_malloc(
+				kBanksBytes,
+				MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT
+			);
+		}
 		if (mem_banks != NULL) {
 			write_log("Allocated mem_banks (256KB) in internal 32-bit memory\n");
 		} else {
-			// Fall back to PSRAM when internal pools are too fragmented.
-			mem_banks = (addrbank **)heap_caps_malloc(65536 * sizeof(addrbank *), MALLOC_CAP_SPIRAM);
+			mem_banks = (addrbank **)heap_caps_malloc(kBanksBytes, MALLOC_CAP_SPIRAM);
 			if (mem_banks != NULL) {
-				write_log("Allocated mem_banks (256KB) in PSRAM (fallback)\n");
+				write_log("Allocated mem_banks (256KB) in PSRAM (preserving internal DMA SRAM)\n");
 			} else {
-				// Final fallback: byte-addressable internal SRAM.
 				mem_banks = (addrbank **)heap_caps_malloc(
-					65536 * sizeof(addrbank *),
+					kBanksBytes,
 					MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
 				);
 				if (mem_banks == NULL) {

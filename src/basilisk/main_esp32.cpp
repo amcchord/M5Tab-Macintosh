@@ -503,8 +503,11 @@ static bool AllocateRAM(void)
 
     Serial.printf("[MAIN] Allocating %d bytes for Mac RAM...\n", RAMSize);
 
-    // Allocate RAM in PSRAM
-    RAMBaseHost = (uint8 *)ps_malloc(RAMSize);
+    // Allocate RAM in PSRAM (128-byte aligned to match ESP32-P4 cache lines / DMA)
+    RAMBaseHost = (uint8 *)heap_caps_aligned_alloc(128, RAMSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!RAMBaseHost) {
+        RAMBaseHost = (uint8 *)ps_malloc(RAMSize);
+    }
     if (!RAMBaseHost) {
         Serial.println("[MAIN] ERROR: Cannot allocate Mac RAM in PSRAM!");
         return false;
