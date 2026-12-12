@@ -133,8 +133,11 @@ class StorageTests(unittest.TestCase):
             ("7.6.1", [(resources + 260, b'\x07\x61')], 0x0900),
             ("7.5", [(resources + 260, b'\x07\x50')], 0),
             ("already clean", [(1034, b'\x01')], 0x0100),
-            ("already inconsistent", [(1034, b'\x08')], 0x0800),
+            ("already inconsistent", [(1034, b'\x08')], 0x0900),
+            ("already clean and inconsistent", [(1034, b'\x09')], 0x0900),
             ("locked", [(1034, b'\x80')], 0x8000),
+            ("locked and inconsistent", [(1034, b'\x88')], 0x8800),
+            ("unknown attribute bit", [(1034, b'\x04')], 0x0400),
             ("wrapper", [(1024 + 124, b'H+')], 0),
             ("mismatched alternate", [(alternate + 2, b'\xff')], 0),
             ("invalid extent", [(1024 + 150, b'\xff\xff')], 0),
@@ -155,9 +158,13 @@ class StorageTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), image)
 
         prefix = bytes(8 * 512)
-        path.write_bytes(prefix + disk)
-        for env in ({}, {"TAB5_TEST_NATIVE": "1"}):
-            for mode, expected, action in [("readonly", "0000", "read"), ("open", "0900", "guest_write")]:
-                subprocess.run([self.work / "image", path, mode, str(len(prefix)), expected, action],
-                               check=True, capture_output=True, env={**os.environ, **env})
-        self.assertEqual(path.read_bytes(), prefix + disk)
+        for init_attr, ro_expected in ((0x00, "0000"), (0x08, "0800")):
+            variant = bytearray(disk)
+            variant[1034] = init_attr
+            for env in ({}, {"TAB5_TEST_NATIVE": "1"}):
+                for mode, expected, action in [("readonly", ro_expected, "read"), ("open", "0900", "guest_write")]:
+                    path.write_bytes(prefix + variant)
+                    subprocess.run([self.work / "image", path, mode, str(len(prefix)), expected, action],
+                                   check=True, capture_output=True, env={**os.environ, **env})
+                    if action == "read":
+                        self.assertEqual(path.read_bytes(), prefix + variant)

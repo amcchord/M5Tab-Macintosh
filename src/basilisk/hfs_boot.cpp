@@ -132,7 +132,9 @@ bool HfsCanDeferBootCheck(void *fh, loff_t start, uint32_t sectors)
     Volume volume = {fh, uint32_t(start), sectors * 512, 0, 0, 0};
     uint8_t mdb[162], other[162], boot[26];
     if (!volume.read(1024, mdb, sizeof(mdb)) || be16(mdb) != 0x4244 ||
-        be16(mdb + 10) != 0 || be16(mdb + 124) == 0x482b) return false;
+        be16(mdb + 124) == 0x482b) return false;
+    const uint16_t atrb = be16(mdb + 10);
+    if (atrb != 0 && atrb != 0x0800) return false;
 
     volume.allocation_start = uint32_t(be16(mdb + 28)) * 512;
     volume.block_size = be32(mdb + 20);
