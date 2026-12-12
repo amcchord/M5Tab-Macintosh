@@ -36,6 +36,7 @@
 #include "aot/aot_profile.h"
 #include "aot/aot_runtime.h"
 #include "video.h"
+#include "mac_clock.h"
 
 #include "board_config.h"
 #include "../firmware_version.h"
@@ -954,6 +955,18 @@ static void processLegacyCommand(char *command)
                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
                       (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        return;
+    }
+    if (strcmp(command, "CLOCK") == 0 || strcmp(command, "CLOCK GET") == 0) {
+        protocolReply("@B2 OK CLOCK %lu\n", (unsigned long)TimerDateTime());
+        return;
+    }
+    unsigned long clock_seconds = 0;
+    char clock_tail = 0;
+    if (sscanf(command, "CLOCK SET %lu%c", &clock_seconds, &clock_tail) == 1) {
+        TimerSetDateTime(static_cast<uint32_t>(clock_seconds));
+        if (!s_emulator_ready) MacClockSave(true);
+        protocolReply("@B2 OK CLOCK %lu\n", (unsigned long)TimerDateTime());
         return;
     }
     if (strcmp(command, "POWER") == 0 || strcmp(command, "POWER STATUS") == 0) {

@@ -77,6 +77,15 @@ class ClockBackendTests(unittest.TestCase):
     def test_save_checkpoint_and_failed_commit_retry(self):
         subprocess.run([str(self.binary), "writes"], check=True)
 
+    def test_direct_set_and_clknomem_d1_byte_extraction(self):
+        subprocess.run([str(self.binary), "direct_set"], check=True)
+        emul_op = (ROOT / "src/basilisk/emul_op.cpp").read_text(encoding="utf-8")
+        self.assertIn("TimerWriteRTCByte(reg, static_cast<uint8_t>((r->d[1] >> 16) & 0xff));", emul_op)
+        self.assertNotIn("TimerWriteRTCByte(reg, static_cast<uint8_t>(r->d[2]));", emul_op)
+        automation = (ROOT / "src/basilisk/automation.cpp").read_text(encoding="utf-8")
+        self.assertIn('"CLOCK GET"', automation)
+        self.assertIn('"CLOCK SET %lu%c"', automation)
+
 
 class ReleaseImagesTests(unittest.TestCase):
     def setUp(self):

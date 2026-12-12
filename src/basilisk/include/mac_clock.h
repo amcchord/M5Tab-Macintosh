@@ -30,6 +30,7 @@ private:
 };
 
 uint32_t TimerDateTime(void);
+void TimerSetDateTime(uint32_t seconds);
 void TimerWriteRTCByte(unsigned reg, uint8_t value);
 // Called on the emulator task, outside the RTC trap; force on clean shutdown.
 void MacClockSave(bool force = false);

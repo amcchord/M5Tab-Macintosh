@@ -25,6 +25,23 @@ int main(int argc, char **argv) {
         assert(TimerDateTime() == 2);
         MacClockSave(true);
         assert(test_saved == 2);
+    } else if (strcmp(argv[1], "direct_set") == 0) {
+        // Post-2019 Mac epoch timestamp (e.g. Dec 11, 2026) set via TimerSetDateTime
+        const uint32_t target = 3879800000u;
+        TimerSetDateTime(target);
+        assert(TimerDateTime() == target);
+        test_now_us += 3000000;
+        assert(TimerDateTime() == target + 3);
+        MacClockSave();
+        assert(test_commits == 1 && test_saved == target + 3);
+        // Simulate Q650.ROM _WriteTime -> ClkNoMem passing each byte in D1[23..16]
+        // while D2 holds leftover 0x3a (which previously produced 0x3a3a3a3a = Dec 15, 1934).
+        const uint32_t updated = 3879801234u;
+        for (unsigned reg = 0; reg < 4; ++reg) {
+            uint32_t d1 = (uint32_t((updated >> (8 * reg)) & 0xffu) << 16) | (reg << 2);
+            TimerWriteRTCByte(reg, uint8_t((d1 >> 16) & 0xffu));
+        }
+        assert(TimerDateTime() == updated);
     } else {
         set_date(1234567890);
         assert(TimerDateTime() == 1234567890);
