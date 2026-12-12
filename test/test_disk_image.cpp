@@ -1,8 +1,32 @@
 #include "disk_image_test_stubs.h"
+#include "native_guest_image.h"
 #include "sys.h"
 #include <signal.h>
 #include <sys/resource.h>
 HostSerial Serial;
+
+static void preallocateTransferBufferLifecycle(const char *path)
+{
+    SysInit();
+    // Repeated preallocation must be idempotent without leaking under ASan.
+    NativeGuestImage::preallocateTransferBuffer();
+    NativeGuestImage::preallocateTransferBuffer();
+    alignas(128) uint8_t buf[1024 + 8];
+    uint8_t *misaligned = buf + 4;
+    for (size_t i = 0; i < 1024; ++i) misaligned[i] = uint8_t(i ^ 0x5a);
+    void *rw = Sys_open(path, false);
+    assert(rw && !SysIsReadOnly(rw));
+    assert(Sys_write(rw, misaligned, 512, 1024) == 1024);
+    uint8_t readback[1024 + 8];
+    memset(readback, 0, sizeof(readback));
+    assert(Sys_read(rw, readback + 4, 512, 1024) == 1024);
+    assert(!memcmp(misaligned, readback + 4, 1024));
+    Sys_close(rw);
+    SysExit();
+    // Re-preallocating after SysExit() must also succeed and release cleanly.
+    NativeGuestImage::preallocateTransferBuffer();
+    NativeGuestImage::releaseTransferBuffer();
+}
 
 // Use a guest address four bytes past a cache line, like a 68k data fork in
 // PSRAM. Read to EOF and force a partial native write across packet boundaries.
@@ -48,6 +72,10 @@ int main(int argc, char **argv)
     assert(argc == 3 || argc == 6);
     if (argc == 3 && !strcmp(argv[2], "native_transfers")) {
         nativeTransfers(argv[1]);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[2], "preallocate_transfer")) {
+        preallocateTransferBufferLifecycle(argv[1]);
         return 0;
     }
     if (argc == 6) {
