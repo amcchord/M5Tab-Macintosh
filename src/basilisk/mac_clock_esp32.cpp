@@ -80,6 +80,13 @@ uint32_t TimerDateTime(void) {
     return clock_state.read(esp_timer_get_time());
 }
 
+void TimerSetDateTime(uint32_t seconds) {
+    initialize_clock();
+    clock_state.set(seconds, esp_timer_get_time());
+    user_set = true;
+    dirty = true;
+}
+
 void TimerWriteRTCByte(unsigned reg, uint8_t value) {
     initialize_clock();
     if (clock_state.writeByte(reg, value, esp_timer_get_time())) {
