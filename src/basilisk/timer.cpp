@@ -18,6 +18,7 @@
  *  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#ifndef TIMER_HOST_TEST
 #include "sysdeps.h"
 #include "timer.h"
 #include "macos_util.h"
@@ -36,6 +37,12 @@
 
 #define DEBUG 0
 #include "debug.h"
+#else
+#include <stdio.h>
+#ifndef D
+#define D(x) do {} while (0)
+#endif
+#endif
 
 
 #define TM_QUEUE 0			// Enable TMQueue management (doesn't work)
@@ -59,7 +66,89 @@ struct TMDesc {
 
 static TMDesc *tmDescList;
 
+// Fixed preallocated pool of TMDesc slots (eliminates heap churn on InsTime/RmvTime)
+static constexpr size_t kTMDescPoolSize = 64;
+#ifdef ESP_PLATFORM
+DRAM_ATTR
+#endif
+static TMDesc tmDescPool[kTMDescPoolSize];
+static TMDesc *tmDescFreeList = NULL;
+static bool tmDescPoolReady = false;
+
+static void init_desc_pool(void)
+{
+	tmDescFreeList = NULL;
+	for (size_t i = kTMDescPoolSize; i > 0; --i) {
+		tmDescPool[i - 1].task = 0;
+		tmDescPool[i - 1].wakeup = 0;
+		tmDescPool[i - 1].next = tmDescFreeList;
+		tmDescFreeList = &tmDescPool[i - 1];
+	}
+	tmDescPoolReady = true;
+}
+
+inline static bool is_pool_desc(const TMDesc *desc)
+{
+	return desc >= &tmDescPool[0] && desc < &tmDescPool[kTMDescPoolSize];
+}
+
+inline static TMDesc *alloc_desc(void)
+{
+	if (!tmDescPoolReady) {
+		init_desc_pool();
+	}
+	if (tmDescFreeList) {
+		TMDesc *desc = tmDescFreeList;
+		tmDescFreeList = desc->next;
+		desc->next = NULL;
+		return desc;
+	}
+	return new TMDesc;
+}
+
+inline static void release_desc_node(TMDesc *desc)
+{
+	if (is_pool_desc(desc)) {
+		desc->task = 0;
+		desc->wakeup = 0;
+		desc->next = tmDescFreeList;
+		tmDescFreeList = desc;
+	} else {
+		delete desc;
+	}
+}
+
 #if PRECISE_TIMING
+#ifdef PRECISE_TIMING_ESP32
+// Safe minimum floor (500 us) so pathological PrimeTime(0) or microsecond
+// guest timers coalesce safely and cannot starve Core 1 instruction execution.
+static constexpr uint64 kMinEsp32TimerDelayUs = 500ULL;
+
+static void schedule_next_esp32_timer(void)
+{
+	bool found = false;
+	tm_time_t earliest = 0;
+	for (TMDesc *d = tmDescList; d; d = d->next) {
+		if (ReadMacInt16(d->task + qType) & 0x8000) {
+			if (!found || timer_cmp_time(d->wakeup, earliest) < 0) {
+				earliest = d->wakeup;
+				found = true;
+			}
+		}
+	}
+	if (!found) {
+		timer_esp32_cancel();
+		return;
+	}
+	tm_time_t now;
+	timer_current_time(now);
+	uint64 delay_us = (timer_cmp_time(earliest, now) > 0) ? (earliest - now) : 0ULL;
+	if (delay_us < kMinEsp32TimerDelayUs) {
+		delay_us = kMinEsp32TimerDelayUs;
+	}
+	timer_esp32_arm_once(delay_us);
+}
+#endif
 #ifdef PRECISE_TIMING_BEOS
 static thread_id timer_thread = -1;
 static bool thread_active = true;
@@ -101,7 +190,7 @@ inline static void free_desc(TMDesc *desc)
 			}
 		}
 	}
-	delete desc;
+	release_desc_node(desc);
 }
 
 /*
@@ -131,6 +220,8 @@ static void enqueue_tm(uint32 tm)
 	uint32 tm_var = ReadMacInt32(0xb30);
 	WriteMacInt32(tm + qLink, ReadMacInt32(tm_var));
 	WriteMacInt32(tm_var, tm);
+#else
+	(void)tm;
 #endif
 }
 
@@ -150,6 +241,8 @@ static void dequeue_tm(uint32 tm)
 			return;
 		}
 	}
+#else
+	(void)tm;
 #endif
 }
 
@@ -266,6 +359,9 @@ void TimerInit(void)
 	TimerReset();
 
 #if PRECISE_TIMING
+#ifdef PRECISE_TIMING_ESP32
+	timer_esp32_init();
+#endif
 	// Start timer thread
 #ifdef PRECISE_TIMING_BEOS
 	wakeup_time_sem = create_sem(1, "Wakeup Time");
@@ -293,6 +389,9 @@ void TimerInit(void)
 void TimerExit(void)
 {
 #if PRECISE_TIMING
+#ifdef PRECISE_TIMING_ESP32
+	timer_esp32_exit();
+#else
 	// Quit timer thread
 	if (timer_thread_active) {
 #ifdef PRECISE_TIMING_BEOS
@@ -312,6 +411,7 @@ void TimerExit(void)
 #endif
 	}
 #endif
+#endif
 }
 
 
@@ -321,13 +421,17 @@ void TimerExit(void)
 
 void TimerReset(void)
 {
+#ifdef PRECISE_TIMING_ESP32
+	timer_esp32_cancel();
+#endif
 	TMDesc *desc = tmDescList;
 	while (desc) {
 		TMDesc *next = desc->next;
-		delete desc;
+		release_desc_node(desc);
 		desc = next;
 	}
 	tmDescList = NULL;
+	init_desc_pool();
 }
 
 
@@ -342,8 +446,9 @@ int16 InsTime(uint32 tm, uint16 trap)
 	if (find_desc(tm))
 		printf("WARNING: InsTime(%08x): Task re-inserted\n", tm);
 	else {
-		TMDesc *desc = new TMDesc;
+		TMDesc *desc = alloc_desc();
 		desc->task = tm;
+		desc->wakeup = 0;
 		desc->next = tmDescList;
 		tmDescList = desc;
 	}
@@ -385,6 +490,9 @@ int16 RmvTime(uint32 tm)
 		WriteMacInt16(tm + qType, ReadMacInt16(tm + qType) & 0x7fff);
 		dequeue_tm(tm);
 #if PRECISE_TIMING
+#ifdef PRECISE_TIMING_ESP32
+		schedule_next_esp32_timer();
+#else
 		// Look for next task to be called and set wakeup_time
 		wakeup_time = wakeup_time_max;
 		for (TMDesc *d = tmDescList; d; d = d->next)
@@ -392,12 +500,17 @@ int16 RmvTime(uint32 tm)
 				if (timer_cmp_time(d->wakeup, wakeup_time) < 0)
 					wakeup_time = d->wakeup;
 #endif
+#endif
 
-		// Compute remaining time
+		// Compute remaining time (clamp to 0 if already expired to avoid uint64 underflow)
 		tm_time_t remaining, current;
 		timer_current_time(current);
-		timer_sub_time(remaining, desc->wakeup, current);
-		WriteMacInt32(tm + tmCount, timer_host2mac_time(remaining));
+		if (timer_cmp_time(desc->wakeup, current) > 0) {
+			timer_sub_time(remaining, desc->wakeup, current);
+			WriteMacInt32(tm + tmCount, timer_host2mac_time(remaining));
+		} else {
+			WriteMacInt32(tm + tmCount, 0);
+		}
 	} else
 		WriteMacInt32(tm + tmCount, 0);
 	D(bug(" tmCount %d\n", ReadMacInt32(tm + tmCount)));
@@ -499,12 +612,16 @@ int16 PrimeTime(uint32 tm, int32 time)
 	WriteMacInt16(tm + qType, ReadMacInt16(tm + qType) | 0x8000);
 	enqueue_tm(tm);
 #if PRECISE_TIMING
+#ifdef PRECISE_TIMING_ESP32
+	schedule_next_esp32_timer();
+#else
 	// Look for next task to be called and set wakeup_time
 	wakeup_time = wakeup_time_max;
 	for (TMDesc *d = tmDescList; d; d = d->next)
 		if ((ReadMacInt16(d->task + qType) & 0x8000))
 			if (timer_cmp_time(d->wakeup, wakeup_time) < 0)
 				wakeup_time = d->wakeup;
+#endif
 #ifdef PRECISE_TIMING_BEOS
 	release_sem(wakeup_time_sem);
 	thread_info info;
@@ -636,6 +753,9 @@ void TimerInterrupt(void)
 	}
 
 #if PRECISE_TIMING
+#ifdef PRECISE_TIMING_ESP32
+	schedule_next_esp32_timer();
+#else
 	// Look for next task to be called and set wakeup_time
 #if PRECISE_TIMING_BEOS
 	while (acquire_sem(wakeup_time_sem) == B_INTERRUPTED) ;
@@ -671,6 +791,7 @@ void TimerInterrupt(void)
 	pthread_mutex_unlock(&wakeup_time_lock);
 	timer_thread_resume();
 	assert(suspend_count == 0);
+#endif
 #endif
 #endif
 }

@@ -46,4 +46,11 @@ extern int32 timer_host2mac_time(tm_time_t hosttime);
 extern void idle_wait(void);
 extern void idle_resume(void);
 
+#ifdef PRECISE_TIMING_ESP32
+extern void timer_esp32_init(void);
+extern void timer_esp32_exit(void);
+extern void timer_esp32_arm_once(uint64 delay_us);
+extern void timer_esp32_cancel(void);
+#endif
+
 #endif
