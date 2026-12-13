@@ -34,6 +34,10 @@
 #include <usb/usb_host.h>
 #include <class/hid/hid.h>
 #include "esp_attr.h"
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(BOARD_M5STACK_TAB5)
+#include "hal/usb_dwc_hal.h"
+#include "hal/usb_dwc_ll.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -311,7 +315,7 @@ static const uint32_t LED_CHECK_INTERVAL_MS = 100;  // Check every 100ms
 // Multi-Device USB Host Types
 // ============================================================================
 
-#define MAX_USB_DEVICES 4
+#define MAX_USB_DEVICES 8
 #define MAX_TRANSFERS_PER_DEVICE 8
 #define MAX_INTERFACES_PER_DEVICE 8
 #define MAX_ENDPOINTS 17
@@ -726,6 +730,66 @@ static void processMouseReport(const usb_transfer_t *transfer, EndpointInfo *ep_
     }
 }
 
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(BOARD_M5STACK_TAB5)
+// ESP-IDF's DWC2 Scatter-Gather DMA HCD lacks USB 2.0 Transaction Translator
+// (TT / split transaction) support, so FS/LS HID devices behind a High-Speed
+// hub are rejected by libusb's hub driver. Setting HCFG.FSLSSUPP forces the
+// Tab5 HS OTG root port to Full/Low-Speed-only so USB 2.0 hubs enumerate at
+// Full-Speed and downstream keyboards/mice work without split transactions.
+static volatile bool s_usb_host_force_fsls = false;
+
+extern "C" {
+void __real_usb_dwc_hal_init(usb_dwc_hal_context_t *hal, int port_id);
+void __real_usb_dwc_hal_core_soft_reset(usb_dwc_hal_context_t *hal);
+esp_err_t __real_hcd_port_command(void *port_hdl, int command);
+
+static void latchFslsHostMode(bool allow_wait) {
+    if (!s_usb_host_force_fsls) return;
+    if (allow_wait) {
+        // After GRSTCTL.CSftRst, ForceHstMode can take up to 25 ms before
+        // GINTSTS.CurMod switches to 1 (Host). Writes to HCFG while CurMod==0
+        // are ignored by the DWC2 core.
+        for (int i = 0; i < 35 && USB_DWC_HS.gintsts_reg.curmod == 0; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+    usb_dwc_ll_hcfg_set_fsls_supp_only(&USB_DWC_HS);
+}
+
+__attribute__((used, noinline))
+void __wrap_usb_dwc_hal_init(usb_dwc_hal_context_t *hal, int port_id) {
+    __real_usb_dwc_hal_init(hal, port_id);
+    if (s_usb_host_force_fsls && hal != NULL && hal->dev == &USB_DWC_HS) {
+        usb_dwc_ll_hcfg_set_fsls_supp_only(hal->dev);
+    }
+}
+
+__attribute__((used, noinline))
+void __wrap_usb_dwc_hal_core_soft_reset(usb_dwc_hal_context_t *hal) {
+    __real_usb_dwc_hal_core_soft_reset(hal);
+    if (s_usb_host_force_fsls && hal != NULL && hal->dev == &USB_DWC_HS) {
+        usb_dwc_ll_hcfg_set_fsls_supp_only(hal->dev);
+    }
+}
+
+__attribute__((used, noinline))
+esp_err_t __wrap_hcd_port_command(void *port_hdl, int command) {
+    // HCD_PORT_CMD_POWER_ON = 0, HCD_PORT_CMD_RESET = 2.
+    // Both run in task context (outside critical sections) after soft reset
+    // recovery or connection debounce, so waiting for CurMod==1 and latching
+    // HCFG.FSLSSUPP=1 here ensures hot-replugged USB 2.0 hubs stay at FS.
+    if (s_usb_host_force_fsls && (command == 0 || command == 2)) {
+        latchFslsHostMode(true);
+        Serial.printf("[USB] hcd_port_command(%d) curmod=%u HCFG=0x%08lx\n",
+                      command,
+                      (unsigned)USB_DWC_HS.gintsts_reg.curmod,
+                      (unsigned long)USB_DWC_HS.hcfg_reg.val);
+    }
+    return __real_hcd_port_command(port_hdl, command);
+}
+}
+#endif
+
 // ============================================================================
 // MultiDeviceUsbHost - USB Host with hub and multi-device support
 // ============================================================================
@@ -745,14 +809,38 @@ public:
     }
 
     void begin() {
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(BOARD_M5STACK_TAB5)
+        s_usb_host_force_fsls = true;
+        const usb_host_config_t host_config = {
+            .skip_phy_setup = false,
+            .root_port_unpowered = true,
+            .intr_flags = ESP_INTR_FLAG_LEVEL1,
+        };
+#else
         const usb_host_config_t host_config = {
             .skip_phy_setup = false,
             .intr_flags = ESP_INTR_FLAG_LEVEL1,
         };
+#endif
         esp_err_t err = usb_host_install(&host_config);
         if (err != ESP_OK) {
             Serial.printf("[USB] usb_host_install() err=0x%x\n", err);
         }
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(BOARD_M5STACK_TAB5)
+        if (err == ESP_OK) {
+            // Allow GUSBCFG.ForceHstMode (25 ms per DWC2 spec) to settle,
+            // latch HCFG.FSLSSUPP=1, then power on the root port.
+            vTaskDelay(pdMS_TO_TICKS(30));
+            usb_dwc_ll_hcfg_set_fsls_supp_only(&USB_DWC_HS);
+            uint32_t hcfg = USB_DWC_HS.hcfg_reg.val;
+            Serial.printf("[USB] Forced Full/Low-Speed-only host mode (HCFG=0x%08lx)\n",
+                          (unsigned long)hcfg);
+            esp_err_t pwr_err = usb_host_lib_set_root_port_power(true);
+            if (pwr_err != ESP_OK) {
+                Serial.printf("[USB] set_root_port_power(true) err=0x%x\n", pwr_err);
+            }
+        }
+#endif
 
         const usb_host_client_config_t client_config = {
             .is_synchronous = true,
@@ -769,6 +857,15 @@ public:
     }
 
     void task() {
+#if defined(CONFIG_IDF_TARGET_ESP32P4) && defined(BOARD_M5STACK_TAB5)
+        if (s_usb_host_force_fsls &&
+            USB_DWC_HS.gintsts_reg.curmod == 1 &&
+            !USB_DWC_HS.hcfg_reg.fslssupp) {
+            usb_dwc_ll_hcfg_set_fsls_supp_only(&USB_DWC_HS);
+            Serial.printf("[USB] Re-latched FSLSSUPP in task (HCFG=0x%08lx)\n",
+                          (unsigned long)USB_DWC_HS.hcfg_reg.val);
+        }
+#endif
         esp_err_t err = usb_host_lib_handle_events(1, &eventFlags);
         (void)err;
 
@@ -906,6 +1003,14 @@ private:
 
         enumerateDevice(slot, config_desc);
 
+        if (dev->interface_count == 0) {
+            // Non-HID device (e.g. a USB hub): close our client handle and
+            // free the slot so hubs do not consume HID slots or block removal.
+            usb_host_device_close(clientHandle, dev->handle);
+            memset(dev, 0, sizeof(UsbDeviceSlot));
+            return;
+        }
+
         if (dev->has_keyboard) {
             Serial.printf("[USB] Device %d: keyboard detected\n", slot);
             usb_keyboard_connected = true;
@@ -936,17 +1041,26 @@ private:
 
         for (int i = 0; i < dev->transfer_count; i++) {
             if (dev->transfers[i] != NULL) {
-                usb_host_endpoint_clear(dev->handle, dev->transfers[i]->bEndpointAddress);
+                uint8_t ep_addr = dev->transfers[i]->bEndpointAddress;
+                usb_host_endpoint_halt(dev->handle, ep_addr);
+                usb_host_endpoint_flush(dev->handle, ep_addr);
+                usb_host_endpoint_clear(dev->handle, ep_addr);
                 usb_host_transfer_free(dev->transfers[i]);
                 dev->transfers[i] = NULL;
             }
         }
 
         for (int i = 0; i < dev->interface_count; i++) {
-            usb_host_interface_release(clientHandle, dev->handle, dev->interfaces[i]);
+            esp_err_t rel_err = usb_host_interface_release(clientHandle, dev->handle, dev->interfaces[i]);
+            if (rel_err != ESP_OK) {
+                Serial.printf("[USB] interface_release(%d) err=0x%x\n", dev->interfaces[i], rel_err);
+            }
         }
 
-        usb_host_device_close(clientHandle, dev->handle);
+        esp_err_t cls_err = usb_host_device_close(clientHandle, dev->handle);
+        if (cls_err != ESP_OK) {
+            Serial.printf("[USB] device_close err=0x%x\n", cls_err);
+        }
 
         memset(dev, 0, sizeof(UsbDeviceSlot));
 
