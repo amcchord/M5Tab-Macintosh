@@ -78,7 +78,7 @@ static inline void FFPU set_fpcr(uae_u32 new_fpcr)
 /* Retrieve a floating-point register value and convert it to double precision */
 static inline double FFPU fpu_get_register(int r)
 {
-    return FPU registers[r];
+    return (double)FPU registers[r];
 }
 
 #endif /* FPU_IMPL_H */

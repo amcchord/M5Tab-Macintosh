@@ -56,10 +56,10 @@ PRIVATE inline uae_u32 FFPU get_fpccr(void)
     if (isnan(FPU result)) {
         fpccr |= FPSR_CCB_NAN;
     }
-    else if (FPU result == 0.0) {
+    else if (iszero(FPU result)) {
         fpccr |= FPSR_CCB_ZERO;
     }
-    else if (FPU result < 0.0) {
+    else if (isneg(FPU result)) {
         fpccr |= FPSR_CCB_NEGATIVE;
     }
     if (isinf(FPU result)) {
@@ -75,13 +75,13 @@ PRIVATE inline void FFPU set_fpccr(uae_u32 new_fpcond)
         make_nan(FPU result);
     }
     else if (new_fpcond & FPSR_CCB_ZERO) {
-        FPU result = 0.0;
+        make_zero_positive(FPU result);
     }
     else if (new_fpcond & FPSR_CCB_NEGATIVE) {
-        FPU result = -1.0;
+        FPU result = -1;
     }
     else {
-        FPU result = +1.0;
+        FPU result = 1;
     }
 }
 
