@@ -474,6 +474,86 @@ static void test_pipeline()
         monitor.set_palette(rgb, 256);
         renderPendingFrame(local_palette);
         assert_panel(panel, guest, depth, flip);
+
+        // No-op palette write (identical RGB888) must submit 0 panel bytes and 0 full redraws.
+        {
+            const uint32 bytes_before = perf_panel_bytes;
+            const uint32 full_before = perf_full_count;
+            monitor.set_palette(rgb, 256);
+            renderPendingFrame(local_palette);
+            assert(perf_panel_bytes == bytes_before);
+            assert(perf_full_count == full_before);
+            assert_panel(panel, guest, depth, flip);
+        }
+
+        // Sub-RGB565-LSB delta (different RGB888, identical RGB565) must submit 0 panel bytes.
+        {
+            uint8 rgb_sub[768];
+            for (int i = 0; i < 256; ++i) {
+                rgb_sub[i * 3 + 0] = (uint8)((rgb[i * 3 + 0] & 0xF8u) | ((rgb[i * 3 + 0] ^ 0x07u) & 0x07u));
+                rgb_sub[i * 3 + 1] = (uint8)((rgb[i * 3 + 1] & 0xFCu) | ((rgb[i * 3 + 1] ^ 0x03u) & 0x03u));
+                rgb_sub[i * 3 + 2] = (uint8)((rgb[i * 3 + 2] & 0xF8u) | ((rgb[i * 3 + 2] ^ 0x07u) & 0x07u));
+            }
+            const uint32 bytes_before = perf_panel_bytes;
+            const uint32 full_before = perf_full_count;
+            monitor.set_palette(rgb_sub, 256);
+            renderPendingFrame(local_palette);
+            assert(perf_panel_bytes == bytes_before);
+            assert(perf_full_count == full_before);
+            assert_panel(panel, guest, depth, flip);
+        }
+
+        // Sparse palette update: place one pixel with index 1 in a uniform index-0 screen.
+        // Changing only index 1 must redraw only that single tile-row (no full redraw)
+        // and produce a bit-exact panel framebuffer.
+        {
+            std::fill(guest.begin(), guest.end(), 0);
+            const int bits = 1 << depth;
+            const int ppb = 8 / bits;
+            const int target_row = TILE_HEIGHT + 3;
+            const int target_col_byte = (TILE_WIDTH * 2) / ppb;
+            const int target_off = target_row * current_bytes_per_row + target_col_byte;
+            guest[target_off] = (uint8)(1u << (8 - bits)); // single pixel of index 1
+            VideoMarkDirtyRange(0, current_bytes_per_row * MAC_SCREEN_HEIGHT);
+            renderPendingFrame(local_palette);
+            assert_panel(panel, guest, depth, flip);
+
+            // Change index 1 to a guaranteed-different RGB565 color
+            rgb[3] ^= 0xF8u;
+            rgb[4] ^= 0xFCu;
+            rgb[5] ^= 0xF8u;
+            const uint32 bytes_before = perf_panel_bytes;
+            const uint32 full_before = perf_full_count;
+            monitor.set_palette(rgb, 256);
+            renderPendingFrame(local_palette);
+            assert(perf_full_count == full_before);
+            assert(perf_panel_bytes - bytes_before ==
+                   (uint32)(TILE_WIDTH * PIXEL_SCALE * PIXEL_SCALE * 2));
+            assert_panel(panel, guest, depth, flip);
+
+            // Change an unused palette index (index 2 in 2/4/8-bit, or index 1 when cleared):
+            // must submit 0 panel bytes while updating local_palette.
+            if (colors > 2) {
+                rgb[6] ^= 0xF8u;
+                const uint32 unused_before = perf_panel_bytes;
+                const uint32 unused_full = perf_full_count;
+                monitor.set_palette(rgb, 256);
+                renderPendingFrame(local_palette);
+                assert(perf_panel_bytes == unused_before);
+                assert(perf_full_count == unused_full);
+                assert_panel(panel, guest, depth, flip);
+            }
+
+            // Sparse palette update with overlay active must still produce exact pixels.
+            test_overlay_covered = true;
+            test_overlay_composites = 0;
+            rgb[3] ^= 0xF8u;
+            monitor.set_palette(rgb, 256);
+            renderPendingFrame(local_palette);
+            assert(test_overlay_composites == 1);
+            assert_panel(panel, guest, depth, flip);
+            test_overlay_covered = false;
+        }
     }
     VideoMarkTilesDirtyRect(INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX);
     assert(collect() == 0);

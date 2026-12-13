@@ -120,6 +120,7 @@ DRAM_ATTR static uint16 palette_rgb565[256];
 
 // Flag to track if palette has changed - avoids unnecessary copies in video task
 static bool palette_changed = true; // protected by frame_spinlock
+static uint64_t palette_dirty_mask[4] = {0, 0, 0, 0}; // protected by frame_spinlock
 static bool pairs_dirty = true;     // video task only: rebuild pairs[] when palette/depth changes
 
 // Dirty tile bitmap - in internal SRAM for fast access during video frame processing
@@ -194,6 +195,8 @@ static volatile uint32_t perf_frame_count = 0;      // Frames rendered
 static volatile uint32_t perf_partial_count = 0;    // Partial updates
 static volatile uint32_t perf_full_count = 0;       // Full updates
 static volatile uint32_t perf_skip_count = 0;       // Skipped frames (no changes)
+static uint32_t perf_palette_noop = 0;              // Palette writes with 0 RGB565 changes
+static uint32_t perf_palette_sparse = 0;            // Sparse palette updates without full redraw
 static volatile uint32_t perf_last_report_ms = 0;   // Last time stats were printed
 #define PERF_REPORT_INTERVAL_MS 30000               // Report every 30 seconds
 
@@ -224,12 +227,25 @@ static inline uint16 rgb888_to_rgb565(uint8 r, uint8 g, uint8 b)
 
 // Caller holds frame_spinlock. The display and capture workers snapshot this
 // converted copy; the Mac driver owns the original RGB entries.
-static void publishPalette(const uint8 *pal, int num)
+static void publishPalette(const uint8 *pal, int num, bool force_full = false)
 {
-    for (int i = 0; i < num && i < 256; ++i, pal += 3)
-        palette_rgb565[i] = rgb888_to_rgb565(pal[0], pal[1], pal[2]);
-    palette_changed = true;
-    force_full_update = true;
+    bool any_changed = false;
+    for (int i = 0; i < num && i < 256; ++i, pal += 3) {
+        const uint16 c = rgb888_to_rgb565(pal[0], pal[1], pal[2]);
+        if (force_full || palette_rgb565[i] != c) {
+            palette_rgb565[i] = c;
+            palette_dirty_mask[i >> 6] |= (UINT64_C(1) << (i & 63));
+            any_changed = true;
+        }
+    }
+    if (force_full) {
+        palette_changed = true;
+        force_full_update = true;
+    } else if (any_changed) {
+        palette_changed = true;
+    } else {
+        perf_palette_noop++;
+    }
 }
 
 void ESP32_monitor_desc::set_palette(uint8 *pal, int num)
@@ -323,7 +339,7 @@ void ESP32_monitor_desc::switch_to_current_mode(void)
     initDefaultPalette(mode.depth, palette);
     portENTER_CRITICAL(&frame_spinlock);
     updateVideoStateCache(mode.depth, mode.bytes_per_row);
-    publishPalette(palette, 256);
+    publishPalette(palette, 256, true);
     portEXIT_CRITICAL(&frame_spinlock);
     set_mac_frame_base(MacFrameBaseMac);
 }
@@ -407,6 +423,106 @@ static void markFullFrame()
     for (int tile = 0; tile < TOTAL_TILES; ++tile)
         collectTileRows(tile, all_tile_rows);
     dirty_tile_count = TOTAL_TILES;
+}
+
+// Mark only the tile rows that reference an index in changed_mask.
+// Returns true if the update is dense enough to warrant a full-frame redraw.
+static bool markPaletteDirtyTiles(const uint8 *src_buffer, video_depth depth,
+                                  uint32 bpr, const uint64_t changed_mask[4])
+{
+    if (!src_buffer) return false;
+    uint64_t m[4] = {changed_mask[0], changed_mask[1], changed_mask[2], changed_mask[3]};
+    int threshold = 32;
+    switch (depth) {
+        case VDEPTH_1BIT: m[0] &= 0x3ULL;    m[1] = m[2] = m[3] = 0; threshold = 1;  break;
+        case VDEPTH_2BIT: m[0] &= 0xFULL;    m[1] = m[2] = m[3] = 0; threshold = 2;  break;
+        case VDEPTH_4BIT: m[0] &= 0xFFFFULL; m[1] = m[2] = m[3] = 0; threshold = 8;  break;
+        case VDEPTH_8BIT:                                            threshold = 32; break;
+        default: return true;
+    }
+    const int changed_count = __builtin_popcountll(m[0]) + __builtin_popcountll(m[1]) +
+                              __builtin_popcountll(m[2]) + __builtin_popcountll(m[3]);
+    if (changed_count == 0) return false;
+    if (changed_count > threshold) return true;
+
+    for (int ty = 0; ty < TILES_Y; ++ty) {
+        const int base_y = ty * TILE_HEIGHT;
+        for (int tx = 0; tx < TILES_X; ++tx) {
+            const int tile = ty * TILES_X + tx;
+            const bool was_dirty = isTileDirty(tile);
+            const uint64_t existing = was_dirty ? dirty_rows[tile] : 0;
+            if (existing == all_tile_rows) continue;
+
+            uint64_t hit_rows = 0;
+            for (int ry = 0; ry < TILE_HEIGHT; ++ry) {
+                const uint64_t rbit = UINT64_C(1) << ry;
+                if (existing & rbit) continue;
+                const uint8 *row_ptr = src_buffer + (uint32)(base_y + ry) * bpr;
+                bool hit = false;
+                switch (depth) {
+                    case VDEPTH_8BIT: {
+                        const uint8 *p = row_ptr + tx * TILE_WIDTH;
+                        for (int x = 0; x < TILE_WIDTH; ++x) {
+                            const uint8 idx = p[x];
+                            if ((m[idx >> 6] & (UINT64_C(1) << (idx & 63))) != 0) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    case VDEPTH_4BIT: {
+                        const uint16 mask16 = (uint16)m[0];
+                        const uint8 *p = row_ptr + tx * (TILE_WIDTH / 2);
+                        for (int x = 0; x < TILE_WIDTH / 2; ++x) {
+                            const uint8 b = p[x];
+                            if ((mask16 & ((1u << (b >> 4)) | (1u << (b & 0x0Fu)))) != 0) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    case VDEPTH_2BIT: {
+                        const uint8 mask4 = (uint8)m[0];
+                        const uint8 *p = row_ptr + tx * (TILE_WIDTH / 4);
+                        for (int x = 0; x < TILE_WIDTH / 4; ++x) {
+                            const uint8 b = p[x];
+                            const uint8 used = (uint8)((1u << (b >> 6)) |
+                                                       (1u << ((b >> 4) & 3u)) |
+                                                       (1u << ((b >> 2) & 3u)) |
+                                                       (1u << (b & 3u)));
+                            if ((mask4 & used) != 0) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    case VDEPTH_1BIT: {
+                        const uint8 skip_byte = (m[0] == 1ULL) ? 0xFFu : 0x00u;
+                        const uint8 *p = row_ptr + tx * (TILE_WIDTH / 8);
+                        for (int x = 0; x < TILE_WIDTH / 8; ++x) {
+                            if (p[x] != skip_byte) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (hit) hit_rows |= rbit;
+            }
+            if (hit_rows) {
+                collectTileRows(tile, hit_rows);
+                if (!was_dirty) dirty_tile_count++;
+            }
+        }
+    }
+    perf_palette_sparse++;
+    return false;
 }
 
 static inline void markTileDirtyBit(int tile_idx)
@@ -851,8 +967,9 @@ static void reportVideoPerfStats(void)
         
         uint32_t total_frames = perf_full_count + perf_partial_count + perf_skip_count;
         if (total_frames > 0 && !AutomationSerialCaptureActive()) {
-            Serial.printf("[VIDEO PERF] frames=%u (full=%u partial=%u skip=%u)\n",
-                          total_frames, perf_full_count, perf_partial_count, perf_skip_count);
+            Serial.printf("[VIDEO PERF] frames=%u (full=%u partial=%u skip=%u pal_noop=%u pal_sparse=%u)\n",
+                          total_frames, perf_full_count, perf_partial_count, perf_skip_count,
+                          perf_palette_noop, perf_palette_sparse);
             Serial.printf("[VIDEO PERF] avg: detect=%uus render=%uus panel_bytes=%u\n",
                           perf_detect_us / (total_frames > 0 ? total_frames : 1),
                           perf_render_us / total_frames, perf_panel_bytes);
@@ -866,6 +983,8 @@ static void reportVideoPerfStats(void)
         perf_partial_count = 0;
         perf_full_count = 0;
         perf_skip_count = 0;
+        perf_palette_noop = 0;
+        perf_palette_sparse = 0;
     }
 }
 
@@ -883,10 +1002,15 @@ static void renderPendingFrame(uint16 *local_palette)
     const uint32 frame_bpr = current_bytes_per_row;
     const int frame_pixels_per_byte = current_pixels_per_byte;
     const uint32 frame_dirty_shift = video_dirty_shift;
+    bool had_palette_change = false;
+    uint64_t pal_changed_mask[4] = {0, 0, 0, 0};
     if (palette_changed) {
         memcpy(local_palette, palette_rgb565, sizeof(palette_rgb565));
+        memcpy(pal_changed_mask, palette_dirty_mask, sizeof(pal_changed_mask));
+        memset(palette_dirty_mask, 0, sizeof(palette_dirty_mask));
         palette_changed = false;
         pairs_dirty = true;
+        had_palette_change = true;
     }
     portEXIT_CRITICAL(&frame_spinlock);
 
@@ -898,6 +1022,11 @@ static void renderPendingFrame(uint16 *local_palette)
     markFullFrame();
 #else
     dirty_tile_count = collectWriteDirtyTiles(frame_bpr, frame_pixels_per_byte, frame_dirty_shift);
+    if (!full_update && had_palette_change) {
+        if (markPaletteDirtyTiles(mac_frame_buffer, frame_depth, frame_bpr, pal_changed_mask)) {
+            full_update = true;
+        }
+    }
 #endif
     t1 = micros();
     perf_detect_us += (t1 - t0);
