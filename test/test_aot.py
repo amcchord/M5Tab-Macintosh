@@ -652,6 +652,15 @@ class AotOptimizationTests(unittest.TestCase):
 
                 HostSetRam(ram, kRamSize);
                 HostSetRom(rom, kRomBase, kRomSize);
+
+                // 0. Before AotInstall() arms RAM modules (aot_ram_enabled == false),
+                //    AotHandleCpusha() must early-return without touching regs.pc_p or epoch.
+                const uae_u32 pre_epoch = aot_flush_epoch;
+                regs.pc_p = nullptr;
+                AotHandleCpusha();
+                assert(aot_flush_epoch == pre_epoch);
+                assert(aot_cpusha_global == 0u && aot_cpusha_narrowed == 0u);
+
                 AotInstall();
 
                 // Verify ROM +0x87810 got patched to 0x7300 and AotOriginalWord recovers 0x08e8.
