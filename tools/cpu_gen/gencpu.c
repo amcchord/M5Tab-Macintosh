@@ -2267,10 +2267,7 @@ static void gen_opcode (unsigned long int opcode)
 		printf ("\tuaecptr mems = m68k_areg(regs, srcreg) & ~15, memd;\n");
 		printf ("\tdstreg = (%s >> 12) & 7;\n", gen_nextiword());
 		printf ("\tmemd = m68k_areg(regs, dstreg) & ~15;\n");
-		printf ("\tput_long(memd, get_long(mems));\n");
-		printf ("\tput_long(memd+4, get_long(mems+4));\n");
-		printf ("\tput_long(memd+8, get_long(mems+8));\n");
-		printf ("\tput_long(memd+12, get_long(mems+12));\n");
+		printf ("\tmove16_copy(mems, memd);\n");
 		printf ("\tif (srcreg != dstreg)\n");
 		printf ("\tm68k_areg(regs, srcreg) += 16;\n");
 		printf ("\tm68k_areg(regs, dstreg) += 16;\n");
@@ -2279,12 +2276,7 @@ static void gen_opcode (unsigned long int opcode)
 		/* Other variants */
 		genamode (curi->smode, "srcreg", curi->size, "mems", 0, 2);
 		genamode (curi->dmode, "dstreg", curi->size, "memd", 0, 2);
-		printf ("\tmemsa &= ~15;\n");
-		printf ("\tmemda &= ~15;\n");
-		printf ("\tput_long(memda, get_long(memsa));\n");
-		printf ("\tput_long(memda+4, get_long(memsa+4));\n");
-		printf ("\tput_long(memda+8, get_long(memsa+8));\n");
-		printf ("\tput_long(memda+12, get_long(memsa+12));\n");
+		printf ("\tmove16_copy(memsa, memda);\n");
 		if ((opcode & 0xfff8) == 0xf600)
 		printf ("\tm68k_areg(regs, srcreg) += 16;\n");
 		else if ((opcode & 0xfff8) == 0xf608)

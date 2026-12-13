@@ -34,6 +34,21 @@ class FirmwareLogicTests(unittest.TestCase):
                             str(ROOT / "test/test_issue_fixes.cpp"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
+    def test_macos81_blockmove_and_swapfree_move16(self):
+        compiler = shutil.which("c++")
+        self.assertIsNotNone(compiler, "A host C++ compiler is required")
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "blockmove-tests"
+            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=undefined,address", "-fno-omit-frame-pointer",
+                            "-I", str(ROOT / "src/basilisk/include"),
+                            str(ROOT / "test/test_block_move_and_move16.cpp"), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+        gencpu = (ROOT / "tools/cpu_gen/gencpu.c").read_text(encoding="utf-8")
+        cpuemu = (ROOT / "src/basilisk/uae_cpu/generated/cpuemu.cpp").read_text(encoding="utf-8")
+        self.assertIn("move16_copy(", gencpu)
+        self.assertEqual(cpuemu.count("move16_copy("), 5)
+
 
 class DSIPatchTests(unittest.TestCase):
     original = ("    esp_lcd_dsi_bus_config_t bus_config;\n"

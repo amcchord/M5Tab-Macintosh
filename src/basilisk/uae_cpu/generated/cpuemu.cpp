@@ -35744,12 +35744,7 @@ void REGPARAM2 CPUFUNC(op_f600_0)(uae_u32 opcode) /* MOVE16.L (An)+,(xxx).L */
 #endif
 {{	uaecptr memsa = m68k_areg(regs, srcreg);
 {	uaecptr memda = get_ilong(2);
-	memsa &= ~15;
-	memda &= ~15;
-	put_long(memda, get_long(memsa));
-	put_long(memda+4, get_long(memsa+4));
-	put_long(memda+8, get_long(memsa+8));
-	put_long(memda+12, get_long(memsa+12));
+	move16_copy(memsa, memda);
 	m68k_areg(regs, srcreg) += 16;
 }}}m68k_incpc(6);
 	cpuop_end();
@@ -35767,12 +35762,7 @@ void REGPARAM2 CPUFUNC(op_f608_0)(uae_u32 opcode) /* MOVE16.L (xxx).L,(An)+ */
 #endif
 {{	uaecptr memsa = get_ilong(2);
 {	uaecptr memda = m68k_areg(regs, dstreg);
-	memsa &= ~15;
-	memda &= ~15;
-	put_long(memda, get_long(memsa));
-	put_long(memda+4, get_long(memsa+4));
-	put_long(memda+8, get_long(memsa+8));
-	put_long(memda+12, get_long(memsa+12));
+	move16_copy(memsa, memda);
 	m68k_areg(regs, dstreg) += 16;
 }}}m68k_incpc(6);
 	cpuop_end();
@@ -35790,12 +35780,7 @@ void REGPARAM2 CPUFUNC(op_f610_0)(uae_u32 opcode) /* MOVE16.L (An),(xxx).L */
 #endif
 {{	uaecptr memsa = m68k_areg(regs, srcreg);
 {	uaecptr memda = get_ilong(2);
-	memsa &= ~15;
-	memda &= ~15;
-	put_long(memda, get_long(memsa));
-	put_long(memda+4, get_long(memsa+4));
-	put_long(memda+8, get_long(memsa+8));
-	put_long(memda+12, get_long(memsa+12));
+	move16_copy(memsa, memda);
 }}}m68k_incpc(6);
 	cpuop_end();
 }
@@ -35812,12 +35797,7 @@ void REGPARAM2 CPUFUNC(op_f618_0)(uae_u32 opcode) /* MOVE16.L (xxx).L,(An) */
 #endif
 {{	uaecptr memsa = get_ilong(2);
 {	uaecptr memda = m68k_areg(regs, dstreg);
-	memsa &= ~15;
-	memda &= ~15;
-	put_long(memda, get_long(memsa));
-	put_long(memda+4, get_long(memsa+4));
-	put_long(memda+8, get_long(memsa+8));
-	put_long(memda+12, get_long(memsa+12));
+	move16_copy(memsa, memda);
 }}}m68k_incpc(6);
 	cpuop_end();
 }
@@ -35836,10 +35816,7 @@ IRAM_ATTR void REGPARAM2 CPUFUNC(op_f620_0)(uae_u32 opcode) /* MOVE16.L (An)+,(A
 {	uaecptr mems = m68k_areg(regs, srcreg) & ~15, memd;
 	dstreg = (get_iword(2) >> 12) & 7;
 	memd = m68k_areg(regs, dstreg) & ~15;
-	put_long(memd, get_long(mems));
-	put_long(memd+4, get_long(mems+4));
-	put_long(memd+8, get_long(mems+8));
-	put_long(memd+12, get_long(mems+12));
+	move16_copy(mems, memd);
 	if (srcreg != dstreg)
 	m68k_areg(regs, srcreg) += 16;
 	m68k_areg(regs, dstreg) += 16;
