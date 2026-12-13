@@ -23,6 +23,7 @@
  */
 
 #include "sysdeps.h"
+#include "sys.h"
 #include "automation.h"
 #include "firmware_update.h"
 #include "boot_gui.h"
@@ -1252,6 +1253,20 @@ static void processLegacyCommand(char *command)
         }
         response[used] = '\0';
         protocolReply("@B2 %s\n", response + 4);
+        return;
+    }
+    if (strcmp(command, "CACHE STATS") == 0) {
+        SysBlockCacheInfo info = {};
+        Sys_get_block_cache_info(&info);
+        protocolReply("@B2 OK CACHE STATS capacity=%lu line=%lu sets=%lu ways=%lu hits=%llu misses=%llu "
+                      "bypasses=%llu wupd=%llu winv=%llu cbytes=%llu bbytes=%llu\n",
+                      (unsigned long)info.capacity_bytes, (unsigned long)info.line_bytes,
+                      (unsigned long)info.sets, (unsigned long)info.ways,
+                      (unsigned long long)info.hits, (unsigned long long)info.misses,
+                      (unsigned long long)info.bypasses, (unsigned long long)info.writes_updated,
+                      (unsigned long long)info.writes_invalidated,
+                      (unsigned long long)info.bytes_from_cache,
+                      (unsigned long long)info.bytes_from_backing);
         return;
     }
     if (strcmp(command, "AOT STATS") == 0) {

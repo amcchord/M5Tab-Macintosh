@@ -595,6 +595,9 @@ static bool InitEmulator(void)
         return false;
     }
 
+    // Allocate the PSRAM 16 KB block cache now that RAM/ROM/video/AOT have claimed PSRAM.
+    Sys_init_block_cache();
+
     // Start 60Hz FreeRTOS timer
     if (!start60HzTimer()) {
         // Non-fatal - will fall back to polling
