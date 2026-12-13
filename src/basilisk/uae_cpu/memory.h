@@ -367,8 +367,33 @@ static ALWAYS_INLINE void put_byte(uaecptr addr, uae_u32 b)
 {
     byteput_1(addr, b);
 }
+#include "guest_range.h"
+#if !defined(AOT_HOST_TEST)
+extern bool TwentyFourBitAddressing;
+#endif
+
 static ALWAYS_INLINE uae_u8 *get_real_address(uaecptr addr)
 {
+#if defined(CPU_INLINE_MEM_FASTPATH)
+#if defined(AOT_HOST_TEST)
+    const bool mode24 = false;
+#else
+    const bool mode24 = TwentyFourBitAddressing;
+#endif
+    if (likely(!mode24)) {
+        if (likely(addr < mem_ram_size())) {
+            return mem_ram_base() + addr;
+        }
+        uae_u8 *fast = GuestTranslateFast(
+            addr, false, nullptr, 0,
+            ROMBaseMac, ROMBaseHost, ROMSize,
+            MacFrameLayout == FLAYOUT_DIRECT, BASILISK_FRAME_BASE_MAC,
+            MacFrameBaseHost, MacFrameSize);
+        if (likely(fast != nullptr)) {
+            return fast;
+        }
+    }
+#endif
     return get_mem_bank(addr).xlateaddr(addr);
 }
 /* gb-- deliberately not implemented since it shall not be used... */

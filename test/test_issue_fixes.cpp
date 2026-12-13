@@ -34,5 +34,35 @@ int main() {
     assert(!GuestRangeContains(0, UINT32_MAX, 0, ram));
     assert(GuestRangeContains(0x40800000, 4096, 0x40800000, 1024 * 1024));
     assert(!GuestRangeContains(0x407fffff, 24, 0x40800000, 1024 * 1024));
+
+    // TAQ-330: inline 32-bit Mac2HostAddr / get_real_address fast-path equivalence.
+    uint8_t fake_ram[4096] = {};
+    uint8_t fake_rom[2048] = {};
+    uint8_t fake_fb[1024] = {};
+    assert(GuestTranslateFast(0, false, fake_ram, sizeof(fake_ram),
+                              0x40800000u, fake_rom, sizeof(fake_rom),
+                              true, 0xA0000000u, fake_fb, sizeof(fake_fb)) == fake_ram);
+    assert(GuestTranslateFast(sizeof(fake_ram) - 1, false, fake_ram, sizeof(fake_ram),
+                              0x40800000u, fake_rom, sizeof(fake_rom),
+                              true, 0xA0000000u, fake_fb, sizeof(fake_fb)) == fake_ram + sizeof(fake_ram) - 1);
+    assert(GuestTranslateFast(sizeof(fake_ram), false, fake_ram, sizeof(fake_ram),
+                              0x40800000u, fake_rom, sizeof(fake_rom),
+                              true, 0xA0000000u, fake_fb, sizeof(fake_fb)) == nullptr);
+    assert(GuestTranslateFast(0x40800123u, false, fake_ram, sizeof(fake_ram),
+                              0x40800000u, fake_rom, sizeof(fake_rom),
+                              true, 0xA0000000u, fake_fb, sizeof(fake_fb)) == fake_rom + 0x123);
+    assert(GuestTranslateFast(0x40800000u + sizeof(fake_rom), false, fake_ram, sizeof(fake_ram),
+                              0x40800000u, fake_rom, sizeof(fake_rom),
+                              true, 0xA0000000u, fake_fb, sizeof(fake_fb)) == nullptr);
+    assert(GuestTranslateFast(0xA0000080u, false, fake_ram, sizeof(fake_ram),
+                              0x40800000u, fake_rom, sizeof(fake_rom),
+                              true, 0xA0000000u, fake_fb, sizeof(fake_fb)) == fake_fb + 0x80);
+    assert(GuestTranslateFast(0xA0000080u, false, fake_ram, sizeof(fake_ram),
+                              0x40800000u, fake_rom, sizeof(fake_rom),
+                              false, 0xA0000000u, fake_fb, sizeof(fake_fb)) == nullptr);
+    // 24-bit mode must always fall back to banked xlateaddr.
+    assert(GuestTranslateFast(0x100u, true, fake_ram, sizeof(fake_ram),
+                              0x40800000u, fake_rom, sizeof(fake_rom),
+                              true, 0xA0000000u, fake_fb, sizeof(fake_fb)) == nullptr);
     return 0;
 }
