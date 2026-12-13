@@ -96,4 +96,22 @@ extern bool Sys_has_dirty_handles(void);
 // 0 if no writes have happened since boot. Used by the idle-flush logic.
 extern uint32_t Sys_last_write_ms(void);
 
+struct SysBlockCacheInfo {
+	uint32_t capacity_bytes;
+	uint32_t line_bytes;
+	uint32_t sets;
+	uint32_t ways;
+	uint64_t hits;
+	uint64_t misses;
+	uint64_t bypasses;
+	uint64_t writes_updated;
+	uint64_t writes_invalidated;
+	uint64_t bytes_from_cache;
+	uint64_t bytes_from_backing;
+};
+
+// Initialize PSRAM block cache after RAM/ROM/framebuffer/AOT allocations.
+extern void Sys_init_block_cache(void);
+extern void Sys_get_block_cache_info(SysBlockCacheInfo *out);
+
 #endif

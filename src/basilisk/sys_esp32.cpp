@@ -18,6 +18,7 @@
 #include <FS.h>
 #endif
 #include "sys.h"
+#include "block_cache.h"
 
 #if (defined(BOARD_M5STACK_TAB5) && TAB5_SD_NATIVE) || defined(DISK_IMAGE_HOST_TEST)
 #include "native_guest_image.h"
@@ -30,6 +31,7 @@ struct file_handle {
 #else
     File file;
 #endif
+    uint32_t cache_id;
     bool is_open;
     bool read_only;
     bool is_floppy;
@@ -48,6 +50,10 @@ static bool sd_initialized = false;
 
 // Open file handles for periodic flush
 static file_handle *open_file_handles[16] = {NULL};
+
+// Shared PSRAM 16 KB 4-way set-associative block/read-ahead cache
+static BlockCache s_block_cache;
+static uint32_t s_next_cache_id = 1;
 
 // Track when the most recent dirty-marking write happened so the main
 // loop's idle-flush path can issue a flush ~500 ms after activity ends.
@@ -159,7 +165,48 @@ uint32_t Sys_last_write_ms(void)
 void SysInit(void)
 {
     init_sd_card();
-    Serial.println("[SYS] Direct I/O mode (no caching)");
+#ifdef DISK_IMAGE_HOST_TEST
+    s_block_cache.initForBudget(128 * 1024);
+#endif
+    Serial.println("[SYS] Storage backend initialized (PSRAM block cache pending post-init sizing)");
+}
+
+void Sys_init_block_cache(void)
+{
+#if !defined(DISK_IMAGE_HOST_TEST) && defined(ESP_PLATFORM)
+    if (s_block_cache.initFromFreePsram(3 * 1024 * 1024, 4 * 1024 * 1024)) {
+        Serial.printf("[SYS] BlockCache: %u KB (%u sets x %u ways x %u KB), free PSRAM=%u KB\n",
+                      (unsigned)(s_block_cache.capacityBytes() / 1024),
+                      (unsigned)s_block_cache.numSets(),
+                      (unsigned)s_block_cache.ways(),
+                      (unsigned)(s_block_cache.lineSize() / 1024),
+                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    } else {
+        Serial.printf("[SYS] BlockCache disabled (free PSRAM=%u KB)\n",
+                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    }
+#else
+    if (!s_block_cache.enabled()) {
+        s_block_cache.initForBudget(128 * 1024);
+    }
+#endif
+}
+
+void Sys_get_block_cache_info(SysBlockCacheInfo *out)
+{
+    if (!out) return;
+    const BlockCacheStats &st = s_block_cache.stats();
+    out->capacity_bytes = (uint32_t)s_block_cache.capacityBytes();
+    out->line_bytes = s_block_cache.lineSize();
+    out->sets = s_block_cache.numSets();
+    out->ways = s_block_cache.ways();
+    out->hits = st.hits;
+    out->misses = st.misses;
+    out->bypasses = st.bypasses;
+    out->writes_updated = st.writes_updated;
+    out->writes_invalidated = st.writes_invalidated;
+    out->bytes_from_cache = st.bytes_from_cache;
+    out->bytes_from_backing = st.bytes_from_backing;
 }
 
 /*
@@ -169,6 +216,7 @@ void SysExit(void)
 {
     // Flush all open files
     Sys_periodic_flush();
+    s_block_cache.reset();
     sd_initialized = false;
 #ifdef TAB5_NATIVE_GUEST_IMAGE
     NativeGuestImage::releaseTransferBuffer();
@@ -273,6 +321,8 @@ void *Sys_open(const char *name, bool read_only, bool is_cdrom, bool startup)
         return NULL;
     }
     
+    fh->cache_id = s_next_cache_id++;
+    if (s_next_cache_id == 0) s_next_cache_id = 1;
     fh->is_open = true;
     fh->pos = 0;
     fh->pos_valid = true;
@@ -293,6 +343,7 @@ void Sys_close(void *arg)
     if (!fh) return;
     
     if (fh->is_open) {
+        s_block_cache.invalidateHandle(fh->cache_id);
         unregister_file_handle(fh);
         fh->file.flush();
         fh->file.close();
@@ -317,27 +368,34 @@ void Sys_prepare_hfs_boot(void *arg, loff_t start, uint32_t sectors)
 }
 
 /*
- *  Read from a file/device - direct read, no caching
+ *  Read from a file/device - backed by PSRAM 16 KB set-associative block cache
  */
 size_t Sys_read(void *arg, void *buffer, loff_t offset, size_t length)
 {
     file_handle *fh = (file_handle *)arg;
-    if (!fh || !fh->is_open || !buffer) {
+    if (!fh || !fh->is_open || !buffer || offset < 0) {
         return 0;
     }
 
-    if (!fh->pos_valid || fh->pos != offset) {
-        if (!fh->file.seek(offset)) {
-            fh->pos_valid = false;
-            return 0;
+    auto readBacking = [&](uint64_t off, uint8_t *dst, size_t len) -> size_t {
+        if (!fh->pos_valid || (uint64_t)fh->pos != off) {
+            if (!fh->file.seek((uint32_t)off)) {
+                fh->pos_valid = false;
+                return 0;
+            }
+            fh->pos = (loff_t)off;
+            fh->pos_valid = true;
         }
-        fh->pos = offset;
-        fh->pos_valid = true;
-    }
+        size_t got = fh->file.read(dst, len);
+        if (got > 0) {
+            fh->pos += (loff_t)got;
+        }
+        return got;
+    };
 
-    size_t read_len = fh->file.read((uint8_t *)buffer, length);
+    size_t read_len = s_block_cache.read(
+        fh->cache_id, (uint64_t)offset, (uint8_t *)buffer, length, readBacking);
     if (read_len > 0) {
-        fh->pos += (loff_t)read_len;
         if (fh->boot_flags_pos && offset >= 0 && offset <= fh->boot_flags_pos &&
             (uint32_t)(fh->boot_flags_pos - offset) < read_len) {
             // Big-endian drAtrb: bit 8 passes the ROM check, bit 11 requests
@@ -349,13 +407,13 @@ size_t Sys_read(void *arg, void *buffer, loff_t offset, size_t length)
 }
 
 /*
- *  Write to a file/device - direct write, no buffering
+ *  Write to a file/device - write-through with coherent block cache update
  *  Marks handle dirty for deferred flush
  */
 size_t Sys_write(void *arg, void *buffer, loff_t offset, size_t length)
 {
     file_handle *fh = (file_handle *)arg;
-    if (!fh || !fh->is_open || !buffer || fh->read_only) {
+    if (!fh || !fh->is_open || !buffer || fh->read_only || offset < 0) {
         return 0;
     }
 
@@ -370,6 +428,7 @@ size_t Sys_write(void *arg, void *buffer, loff_t offset, size_t length)
 
     size_t written = fh->file.write((uint8_t *)buffer, length);
     if (written > 0) {
+        s_block_cache.onWrite(fh->cache_id, (uint64_t)offset, (const uint8_t *)buffer, written);
         if (fh->boot_flags_pos && offset >= 0 && offset <= fh->boot_flags_pos &&
             (uint32_t)(fh->boot_flags_pos - offset) < written)
             fh->boot_flags_pos = 0;
