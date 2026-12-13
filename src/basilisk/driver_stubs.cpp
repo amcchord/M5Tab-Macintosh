@@ -16,6 +16,9 @@
 // Note: ether.h not needed - real ethernet implementation in ether.cpp/ether_esp32.cpp
 // Note: audio.h not needed - real audio implementation in audio.cpp/audio_esp32.cpp
 #include "user_strings.h"
+#ifdef ESP_PLATFORM
+#include <esp_timer.h>
+#endif
 
 /*
  * Global tick inhibit flag (referenced by emul_op.cpp)
@@ -86,18 +89,26 @@ void SerialInterrupt(void) {}
  * Timer functions - ESP32 implementation
  */
 
-// Get current time in microseconds
+// Get current time in microseconds (monotonic hardware timer on ESP32)
 void timer_current_time(uint64 &time) {
+#ifdef ESP_PLATFORM
+    time = (uint64)esp_timer_get_time();
+#else
     struct timeval tv;
     gettimeofday(&tv, NULL);
     time = (uint64)tv.tv_sec * 1000000 + tv.tv_usec;
+#endif
 }
 
 // Return microsecond counter (split into hi/lo 32-bit parts)
 void Microseconds(uint32 &hi, uint32 &lo) {
+#ifdef ESP_PLATFORM
+    uint64 us = (uint64)esp_timer_get_time();
+#else
     struct timeval tv;
     gettimeofday(&tv, NULL);
     uint64 us = (uint64)tv.tv_sec * 1000000 + tv.tv_usec;
+#endif
     hi = (uint32)(us >> 32);
     lo = (uint32)(us & 0xFFFFFFFF);
 }
