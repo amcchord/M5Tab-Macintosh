@@ -105,6 +105,9 @@ PRIVATE inline void FFPU make_quotient(fpu_register const & quotient, uae_u32 si
 // to_single
 PRIVATE inline fpu_register FFPU make_single(uae_u32 value)
 {
+#if defined(USE_FP80)
+    return fp80::from_single_bits(value);
+#else
     fpu_single result = 0;
     fp_declare_init_shape(srp, result, single);
     srp->ieee.negative  = (value >> 31) & 1;
@@ -112,11 +115,15 @@ PRIVATE inline fpu_register FFPU make_single(uae_u32 value)
     srp->ieee.mantissa  = value & 0x007fffff;
     fpu_debug(("make_single (%X) = %.04f\n", value, (double)result));
     return result;
+#endif
 }
 
 // from_single
 PRIVATE inline uae_u32 FFPU extract_single(fpu_register const & src)
 {
+#if defined(USE_FP80)
+    return src.to_single_bits();
+#else
     fpu_single input = (fpu_single)src;
     fp_declare_init_shape(sip, input, single);
     uae_u32 result = (sip->ieee.negative << 31)
@@ -124,9 +131,33 @@ PRIVATE inline uae_u32 FFPU extract_single(fpu_register const & src)
                    | sip->ieee.mantissa;
     fpu_debug(("extract_single (%.04f) = %X\n", (double)src, result));
     return result;
+#endif
 }
 
 // to_exten
+#if defined(USE_FP80)
+
+PRIVATE inline fpu_register FFPU make_extended(uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3)
+{
+    return fp80::from_extended(wrd1, wrd2, wrd3);
+}
+
+// make_extended_no_normalize (used by FMOVEM.X register restore)
+PRIVATE inline void FFPU make_extended_no_normalize(
+    uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3, fpu_register & result)
+{
+    result = fp80::from_extended(wrd1, wrd2, wrd3);
+}
+
+// from_exten
+PRIVATE inline void FFPU extract_extended(fpu_register const & src,
+    uae_u32 * wrd1, uae_u32 * wrd2, uae_u32 * wrd3)
+{
+    src.to_extended(wrd1, wrd2, wrd3);
+}
+
+#else /* !USE_FP80 */
+
 PRIVATE inline fpu_register FFPU make_extended(uae_u32 wrd1, uae_u32 wrd2, uae_u32 wrd3)
 {
     // is it zero?
@@ -234,9 +265,14 @@ PRIVATE inline void FFPU extract_extended(fpu_register const & src,
     fpu_debug(("extract_extended (%.04f) = %X,%X,%X\n", (double)src, *wrd1, *wrd2, *wrd3));
 }
 
+#endif /* USE_FP80 */
+
 // to_double
 PRIVATE inline fpu_register FFPU make_double(uae_u32 wrd1, uae_u32 wrd2)
 {
+#if defined(USE_FP80)
+    return fp80::from_double_bits(((uint64_t)wrd1 << 32) | (uint64_t)wrd2);
+#else
     union {
         fpu_double value;
         uae_u32    parts[2];
@@ -246,12 +282,18 @@ PRIVATE inline fpu_register FFPU make_double(uae_u32 wrd1, uae_u32 wrd2)
     dest.parts[1] = wrd1;
     fpu_debug(("make_double (%X,%X) = %.04f\n", wrd1, wrd2, dest.value));
     return (fpu_register)(dest.value);
+#endif
 }
 
 // from_double
 PRIVATE inline void FFPU extract_double(fpu_register const & src, 
     uae_u32 * wrd1, uae_u32 * wrd2)
 {
+#if defined(USE_FP80)
+    uint64_t bits = src.to_double_bits();
+    *wrd1 = (uae_u32)(bits >> 32);
+    *wrd2 = (uae_u32)bits;
+#else
     union {
         fpu_double value;
         uae_u32    parts[2];
@@ -261,6 +303,7 @@ PRIVATE inline void FFPU extract_double(fpu_register const & src,
     *wrd2 = dest.parts[0];
     *wrd1 = dest.parts[1];
     fpu_debug(("extract_double (%.04f) = %X,%X\n", (double)src, *wrd1, *wrd2));
+#endif
 }
 
 // to_pack
@@ -313,7 +356,7 @@ PRIVATE inline void FFPU extract_packed(fpu_register const & src, uae_u32 * wrd1
     char *cp;
     char str[100];
 
-    sprintf(str, "%.16e", src);
+    sprintf(str, "%.16e", (double)src);
 
     fpu_debug(("extract_packed(%.04f,%s)\n", (double)src, str));
 
@@ -498,28 +541,27 @@ PRIVATE inline int FFPU get_fp_value(uae_u32 opcode, uae_u16 extra, fpu_register
     return 1;
 }
 
-/* Convert the FP value to integer according to the current m68k rounding mode */
-PRIVATE inline uae_s32 FFPU toint(fpu_register const & src)
+/* Round the FP value to an integer-valued FP number according to current m68k rounding mode */
+PRIVATE inline fpu_register FFPU round_to_int(fpu_register const & src)
 {
-    fpu_register result;
     switch (get_fpcr() & 0x30) {
     case FPCR_ROUND_ZERO:
-        result = fp_round_to_zero(src);
-        break;
+        return fp_round_to_zero(src);
     case FPCR_ROUND_MINF:
-        result = fp_round_to_minus_infinity(src);
-        break;
+        return fp_round_to_minus_infinity(src);
     case FPCR_ROUND_NEAR:
-        result = fp_round_to_nearest(src);
-        break;
+        return fp_round_to_nearest(src);
     case FPCR_ROUND_PINF:
-        result = fp_round_to_plus_infinity(src);
-        break;
+        return fp_round_to_plus_infinity(src);
     default:
-        result = src; /* should never be reached */
-        break;
+        return src; /* should never be reached */
     }
-    return (uae_s32)result;
+}
+
+/* Convert the FP value to 32-bit integer according to the current m68k rounding mode */
+PRIVATE inline uae_s32 FFPU toint(fpu_register const & src)
+{
+    return (uae_s32)round_to_int(src);
 }
 
 PRIVATE inline int FFPU put_fp_value(uae_u32 opcode, uae_u16 extra, fpu_register const & value)
@@ -711,13 +753,9 @@ PRIVATE inline int FFPU get_fp_ad(uae_u32 opcode, uae_u32 * ad)
 
 PRIVATE inline int FFPU fpp_cond(int condition)
 {
-    int N   = (FPU result < 0.0);
-    int Z   = (FPU result == 0.0);
     int NaN = isnan(FPU result);
-    
-    if (NaN) {
-        N = Z = 0;
-    }
+    int Z   = (!NaN && iszero(FPU result));
+    int N   = (!NaN && !Z && isneg(FPU result));
 
     switch (condition) {
     case 0x00:  CONDRET("False", 0);
@@ -1311,87 +1349,55 @@ void FFPU fpuop_arithmetic(uae_u32 opcode, uae_u32 extra)
         if ((extra & 0xfc00) == 0x5c00) {
             fpu_debug(("FMOVECR memory->FPP\n"));
             switch (extra & 0x7f) {
-            case 0x00:
-                FPU registers[reg] = 3.1415926535897932384626433832795;
-                fpu_debug(("FP const: Pi\n"));
-                break;
-            case 0x0b:
-                FPU registers[reg] = 0.30102999566398119521373889472449;
-                fpu_debug(("FP const: Log 10 (2)\n"));
-                break;
-            case 0x0c:
-                FPU registers[reg] = 2.7182818284590452353602874713527;
-                fpu_debug(("FP const: e\n"));
-                break;
-            case 0x0d:
-                FPU registers[reg] = 1.4426950408889634073599246810019;
-                fpu_debug(("FP const: Log 2 (e)\n"));
-                break;
-            case 0x0e:
-                FPU registers[reg] = 0.43429448190325182765112891891661;
-                fpu_debug(("FP const: Log 10 (e)\n"));
-                break;
-            case 0x0f:
-                FPU registers[reg] = 0.0;
-                fpu_debug(("FP const: zero\n"));
-                break;
-            case 0x30:
-                FPU registers[reg] = 0.69314718055994530941723212145818;
-                fpu_debug(("FP const: ln(2)\n"));
-                break;
-            case 0x31:
-                FPU registers[reg] = 2.3025850929940456840179914546844;
-                fpu_debug(("FP const: ln(10)\n"));
-                break;
-            case 0x32:
-                FPU registers[reg] = 1.0e0;
-                fpu_debug(("FP const: 1.0e0\n"));
-                break;
-            case 0x33:
-                FPU registers[reg] = 1.0e1;
-                fpu_debug(("FP const: 1.0e1\n"));
-                break;
-            case 0x34:
-                FPU registers[reg] = 1.0e2;
-                fpu_debug(("FP const: 1.0e2\n"));
-                break;
-            case 0x35:
-                FPU registers[reg] = 1.0e4;
-                fpu_debug(("FP const: 1.0e4\n"));
-                break;
-            case 0x36:
-                FPU registers[reg] = 1.0e8;
-                fpu_debug(("FP const: 1.0e8\n"));
-                break;
-            case 0x37:
-                FPU registers[reg] = 1.0e16;
-                fpu_debug(("FP const: 1.0e16\n"));
-                break;
-            case 0x38:
-                FPU registers[reg] = 1.0e32;
-                fpu_debug(("FP const: 1.0e32\n"));
-                break;
-            case 0x39:
-                FPU registers[reg] = 1.0e64;
-                fpu_debug(("FP const: 1.0e64\n"));
-                break;
-            case 0x3a:
-                FPU registers[reg] = 1.0e128;
-                fpu_debug(("FP const: 1.0e128\n"));
-                break;
-            case 0x3b:
-                FPU registers[reg] = 1.0e256;
-                fpu_debug(("FP const: 1.0e256\n"));
-                break;
-            // Note: 1.0e512 and above overflow double precision
-            // They will become infinity, which is acceptable behavior
+#if defined(USE_FP80)
+            case 0x00: FPU registers[reg] = fp80::from_raw(0x4000, 0xc90fdaa22168c235ULL); break; // Pi
+            case 0x0b: FPU registers[reg] = fp80::from_raw(0x3ffd, 0x9a209a84fbcff799ULL); break; // log10(2)
+            case 0x0c: FPU registers[reg] = fp80::from_raw(0x4000, 0xadf85458a2bb4a9bULL); break; // e
+            case 0x0d: FPU registers[reg] = fp80::from_raw(0x3fff, 0xb8aa3b295c17f0bcULL); break; // log2(e)
+            case 0x0e: FPU registers[reg] = fp80::from_raw(0x3ffd, 0xde5bd8a937287195ULL); break; // log10(e)
+            case 0x0f: FPU registers[reg] = fp80::zero(false);                             break; // 0.0
+            case 0x30: FPU registers[reg] = fp80::from_raw(0x3ffe, 0xb17217f7d1cf79acULL); break; // ln(2)
+            case 0x31: FPU registers[reg] = fp80::from_raw(0x4000, 0x935d8dddaaa8ac17ULL); break; // ln(10)
+            case 0x32: FPU registers[reg] = fp80::from_raw(0x3fff, 0x8000000000000000ULL); break; // 1e0
+            case 0x33: FPU registers[reg] = fp80::from_raw(0x4002, 0xa000000000000000ULL); break; // 1e1
+            case 0x34: FPU registers[reg] = fp80::from_raw(0x4005, 0xc800000000000000ULL); break; // 1e2
+            case 0x35: FPU registers[reg] = fp80::from_raw(0x400c, 0x9c40000000000000ULL); break; // 1e4
+            case 0x36: FPU registers[reg] = fp80::from_raw(0x4019, 0xbebc200000000000ULL); break; // 1e8
+            case 0x37: FPU registers[reg] = fp80::from_raw(0x4034, 0x8e1bc9bf04000000ULL); break; // 1e16
+            case 0x38: FPU registers[reg] = fp80::from_raw(0x4069, 0x9dc5ada82b70b59eULL); break; // 1e32
+            case 0x39: FPU registers[reg] = fp80::from_raw(0x40d3, 0xc2781f49ffcfa6d5ULL); break; // 1e64
+            case 0x3a: FPU registers[reg] = fp80::from_raw(0x41a8, 0x93ba47c980e98ce0ULL); break; // 1e128
+            case 0x3b: FPU registers[reg] = fp80::from_raw(0x4351, 0xaa7eebfb9df9de8eULL); break; // 1e256
+            case 0x3c: FPU registers[reg] = fp80::from_raw(0x46a3, 0xe319a0aea60e91c7ULL); break; // 1e512
+            case 0x3d: FPU registers[reg] = fp80::from_raw(0x4d48, 0xc976758681750c17ULL); break; // 1e1024
+            case 0x3e: FPU registers[reg] = fp80::from_raw(0x5a92, 0x9e8b3b5dc53d5de5ULL); break; // 1e2048
+            case 0x3f: FPU registers[reg] = fp80::from_raw(0x7525, 0xc46052028a20979bULL); break; // 1e4096
+#else
+            case 0x00: FPU registers[reg] = (fpu_register)3.14159265358979323846; break;
+            case 0x0b: FPU registers[reg] = (fpu_register)0.30102999566398119521; break;
+            case 0x0c: FPU registers[reg] = (fpu_register)2.71828182845904523536; break;
+            case 0x0d: FPU registers[reg] = (fpu_register)1.44269504088896340736; break;
+            case 0x0e: FPU registers[reg] = (fpu_register)0.43429448190325182765; break;
+            case 0x0f: FPU registers[reg] = (fpu_register)0.0;                    break;
+            case 0x30: FPU registers[reg] = (fpu_register)0.69314718055994530942; break;
+            case 0x31: FPU registers[reg] = (fpu_register)2.30258509299404568402; break;
+            case 0x32: FPU registers[reg] = (fpu_register)1.0e0;                  break;
+            case 0x33: FPU registers[reg] = (fpu_register)1.0e1;                  break;
+            case 0x34: FPU registers[reg] = (fpu_register)1.0e2;                  break;
+            case 0x35: FPU registers[reg] = (fpu_register)1.0e4;                  break;
+            case 0x36: FPU registers[reg] = (fpu_register)1.0e8;                  break;
+            case 0x37: FPU registers[reg] = (fpu_register)1.0e16;                 break;
+            case 0x38: FPU registers[reg] = (fpu_register)1.0e32;                 break;
+            case 0x39: FPU registers[reg] = (fpu_register)1.0e64;                 break;
+            case 0x3a: FPU registers[reg] = (fpu_register)1.0e128;                break;
+            case 0x3b: FPU registers[reg] = (fpu_register)1.0e256;                break;
             case 0x3c:
             case 0x3d:
             case 0x3e:
             case 0x3f:
                 make_inf_positive(FPU registers[reg]);
-                fpu_debug(("FP const: large power of 10 (inf)\n"));
                 break;
+#endif
             default:
                 m68k_setpc(m68k_getpc() - 4);
                 op_illg(opcode);
@@ -1538,7 +1544,7 @@ void FFPU fpuop_arithmetic(uae_u32 opcode, uae_u32 extra)
             break;
         case 0x01:      /* FINT */
             fpu_debug(("FINT %.04f\n", (double)src));
-            FPU registers[reg] = toint(src);
+            FPU registers[reg] = round_to_int(src);
             make_fpsr(FPU registers[reg]);
             break;
         case 0x02:      /* FSINH */
@@ -1558,12 +1564,12 @@ void FFPU fpuop_arithmetic(uae_u32 opcode, uae_u32 extra)
             break;
         case 0x06:      /* FLOGNP1 */
             fpu_debug(("FLOGNP1 %.04f\n", (double)src));
-            FPU registers[reg] = fp_log(src + 1.0);
+            FPU registers[reg] = fp_log(src + (fpu_register)1.0);
             make_fpsr(FPU registers[reg]);
             break;
         case 0x08:      /* FETOXM1 */
             fpu_debug(("FETOXM1 %.04f\n", (double)src));
-            FPU registers[reg] = fp_exp(src) - 1.0;
+            FPU registers[reg] = fp_exp(src) - (fpu_register)1.0;
             make_fpsr(FPU registers[reg]);
             break;
         case 0x09:      /* FTANH */
@@ -1603,12 +1609,12 @@ void FFPU fpuop_arithmetic(uae_u32 opcode, uae_u32 extra)
             break;
         case 0x11:      /* FTWOTOX */
             fpu_debug(("FTWOTOX %.04f\n", (double)src));
-            FPU registers[reg] = fp_pow(2.0, src);
+            FPU registers[reg] = fp_pow((fpu_register)2.0, src);
             make_fpsr(FPU registers[reg]);
             break;
         case 0x12:      /* FTENTOX */
             fpu_debug(("FTENTOX %.04f\n", (double)src));
-            FPU registers[reg] = fp_pow(10.0, src);
+            FPU registers[reg] = fp_pow((fpu_register)10.0, src);
             make_fpsr(FPU registers[reg]);
             break;
         case 0x14:      /* FLOGN */
@@ -1623,7 +1629,7 @@ void FFPU fpuop_arithmetic(uae_u32 opcode, uae_u32 extra)
             break;
         case 0x16:      /* FLOG2 */
             fpu_debug(("FLOG2 %.04f\n", (double)src));
-            FPU registers[reg] = fp_log(src) / fp_log(2.0);
+            FPU registers[reg] = fp_log(src) / fp_log((fpu_register)2.0);
             make_fpsr(FPU registers[reg]);
             break;
         case 0x18:      /* FABS */
@@ -1656,6 +1662,9 @@ void FFPU fpuop_arithmetic(uae_u32 opcode, uae_u32 extra)
             if (isinf(src)) {
                 make_nan(FPU registers[reg]);
             }
+            else if (isnan(src) || iszero(src)) {
+                FPU registers[reg] = src;
+            }
             else {
                 FPU registers[reg] = fast_fgetexp(src);
             }
@@ -1663,8 +1672,8 @@ void FFPU fpuop_arithmetic(uae_u32 opcode, uae_u32 extra)
             break;
         case 0x1f:      /* FGETMAN */
             fpu_debug(("FGETMAN %.04f\n", (double)src));
-            if (src == 0) {
-                FPU registers[reg] = 0;
+            if (iszero(src)) {
+                make_zero_positive(FPU registers[reg]);
             }
             else if (isinf(src)) {
                 make_nan(FPU registers[reg]);
@@ -1741,23 +1750,22 @@ void FFPU fpuop_arithmetic(uae_u32 opcode, uae_u32 extra)
             fpu_debug(("FSCALE %.04f\n", (double)src));
             get_dest_flags(FPU registers[reg]);
             get_source_flags(src);
-            if (fl_source.in_range && fl_dest.in_range) {
-                int scale_factor = (int)fp_round_to_zero(src);
-                fp_declare_init_shape(sxp, FPU registers[reg], double);
-                uae_u32 exp = sxp->ieee.exponent + scale_factor;
-                if (exp < FP_EXTENDED_EXP_BIAS - FP_DOUBLE_EXP_BIAS) {
-                    exp = 0;
+            if (fl_dest.nan || fl_source.nan || fl_source.infinity) {
+                make_nan(FPU registers[reg]);
+            }
+            else if (fl_source.in_range && fl_dest.in_range) {
+                fpu_register s = fp_round_to_zero(src);
+                if (s > (fpu_register)32768.0) {
+                    if (fl_dest.negative) make_inf_negative(FPU registers[reg]);
+                    else make_inf_positive(FPU registers[reg]);
                 }
-                else if (exp > FP_EXTENDED_EXP_BIAS + FP_DOUBLE_EXP_BIAS) {
-                    exp = FP_DOUBLE_EXP_MAX;
+                else if (s < (fpu_register)-32768.0) {
+                    if (fl_dest.negative) make_zero_negative(FPU registers[reg]);
+                    else make_zero_positive(FPU registers[reg]);
                 }
                 else {
-                    exp += FP_DOUBLE_EXP_BIAS - FP_EXTENDED_EXP_BIAS;
+                    FPU registers[reg] = fp_ldexp(FPU registers[reg], (int)s);
                 }
-                sxp->ieee.exponent = exp;
-            }
-            else if (fl_source.infinity) {
-                make_nan(FPU registers[reg]);
             }
             make_fpsr(FPU registers[reg]);
             break;
@@ -1843,8 +1851,14 @@ PUBLIC void FFPU fpu_init(bool integral_68040)
         make_nan(FPU registers[i]);
     }
 
-    printf("[FPU] Initialized IEEE FPU emulation (68040 integral: %s)\n", 
-           integral_68040 ? "yes" : "no");
+    printf("[FPU] Initialized IEEE FPU emulation (68040 integral: %s, regs: %s)\n", 
+           integral_68040 ? "yes" : "no",
+#if defined(USE_FP80)
+           "80-bit native fp80"
+#else
+           "64-bit double"
+#endif
+           );
 }
 
 PUBLIC void FFPU fpu_exit(void)
