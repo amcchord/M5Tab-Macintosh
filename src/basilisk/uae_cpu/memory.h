@@ -375,4 +375,21 @@ static ALWAYS_INLINE uae_u8 *get_real_address(uaecptr addr)
 extern uae_u32 get_virtual_address(uae_u8 *addr);
 #endif /* DIRECT_ADDRESSING || REAL_ADDRESSING */
 
+#include "native_block_move.h"
+
+static ALWAYS_INLINE void move16_copy(uaecptr mems, uaecptr memd)
+{
+#if !DIRECT_ADDRESSING && !REAL_ADDRESSING && defined(CPU_INLINE_MEM_FASTPATH)
+    NativeMove16Copy(
+        mems, memd, mem_ram_base(), mem_ram_size(),
+        [](uint32_t a) -> uint32_t { return get_long(a); },
+        [](uint32_t a, uint32_t v) { put_long(a, v); });
+#else
+    NativeMove16Copy(
+        mems, memd, nullptr, 0,
+        [](uint32_t a) -> uint32_t { return get_long(a); },
+        [](uint32_t a, uint32_t v) { put_long(a, v); });
+#endif
+}
+
 #endif /* MEMORY_H */
