@@ -240,7 +240,10 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 					}
 					r->d[2] = b;
 				} else if (reg < 0x08) {
-					TimerWriteRTCByte(reg, static_cast<uint8_t>(r->d[2]));
+					// Mac ROM ClkNoMem passes the write byte in D1[23..16] (via
+					// swap d1 before SendByte), not D2. Reading D2 wrote leftover
+					// 0x3a bytes (0x3a3a3a3a = Dec 15, 1934) on every _WriteTime.
+					TimerWriteRTCByte(reg, static_cast<uint8_t>((r->d[1] >> 16) & 0xff));
 				} else
 					D(bug("RTC %s op %d, d1 %08lx d2 %08lx\n", is_read ? "read" : "write", reg, r->d[1], r->d[2]));
 			}
