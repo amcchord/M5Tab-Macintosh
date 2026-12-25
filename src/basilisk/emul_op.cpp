@@ -26,6 +26,7 @@
 #include "main.h"
 #include "macos_util.h"
 #include "rom_patches.h"
+#include "native_block_move.h"
 #include "rsrc_patches.h"
 #include "xpram.h"
 #include "adb.h"
@@ -117,6 +118,30 @@ void reportIRQProfile(uint32 current_time_ms)
 /*
  *  Execute EMUL_OP opcode (called by 68k emulator or Illegal Instruction trap handler)
  */
+
+uint64_t native_bmove_calls = 0;
+uint64_t native_bmove_data_calls = 0;
+
+void NativeBlockMoveTrap(uint32 src, uint32 dst, int32 byte_count, bool flush_cache)
+{
+	if (flush_cache) {
+		++native_bmove_calls;
+	} else {
+		++native_bmove_data_calls;
+	}
+	const NativeBlockMoveMemory mem = {
+		RAMBaseHost, RAMSize,
+		ROMBaseMac, ROMBaseHost, ROMSize,
+		MacFrameLayout == FLAYOUT_DIRECT, BASILISK_FRAME_BASE_MAC,
+		MacFrameBaseHost, MacFrameSize
+	};
+	NativeBlockMoveExecute(
+		mem, src, dst, byte_count, flush_cache,
+		[](uint32_t off, uint32_t len) { VideoMarkDirtyRange(off, len); },
+		[](void *p, uint32_t len) { FlushCodeCache(p, len); },
+		[](uint32_t a) -> uint8_t { return (uint8_t)get_byte(a); },
+		[](uint32_t a, uint8_t v) { put_byte(a, v); });
+}
 
 void EmulOp(uint16 opcode, M68kRegisters *r)
 {
@@ -688,44 +713,7 @@ void EmulOp(uint16 opcode, M68kRegisters *r)
 		case M68K_EMUL_OP_NATIVE_BLOCK_MOVE: {
 			/* The System 7 gpch enters its copy implementation with the
 			 * register-based BlockMove ABI already decoded by Mac OS. */
-			const uint32 src = r->a[0];
-			const uint32 dst = r->a[1];
-			const int32 byte_count = (int32)r->d[0];
-			if (byte_count <= 0) {
-				r->d[0] = 0;
-				break;
-			}
-
-			const uint32 size = (uint32)byte_count;
-			const bool ram_src = src < RAMSize && size <= RAMSize - src;
-			const bool ram_dst = dst < RAMSize && size <= RAMSize - dst;
-			const bool rom_src = src >= ROMBaseMac && src - ROMBaseMac < ROMSize &&
-			                      size <= ROMSize - (src - ROMBaseMac);
-			const bool frame_dst = MacFrameLayout == FLAYOUT_DIRECT &&
-			                       dst >= BASILISK_FRAME_BASE_MAC &&
-			                       dst - BASILISK_FRAME_BASE_MAC < MacFrameSize &&
-			                       size <= MacFrameSize -
-			                                   (dst - BASILISK_FRAME_BASE_MAC);
-
-			if (ram_src && ram_dst) {
-				memmove(RAMBaseHost + dst, RAMBaseHost + src, size);
-			} else if (rom_src && ram_dst) {
-				memmove(RAMBaseHost + dst,
-				        ROMBaseHost + (src - ROMBaseMac), size);
-			} else if (ram_src && frame_dst) {
-				const uint32 frame_offset = dst - BASILISK_FRAME_BASE_MAC;
-				memmove(MacFrameBaseHost + frame_offset, RAMBaseHost + src, size);
-				VideoMarkDirtyRange(frame_offset, size);
-			} else if (dst > src && dst - src < size) {
-				for (uint32 offset = size; offset != 0; --offset)
-					put_byte(dst + offset - 1, get_byte(src + offset - 1));
-			} else {
-				for (uint32 offset = 0; offset < size; ++offset)
-					put_byte(dst + offset, get_byte(src + offset));
-			}
-
-			if (ram_dst)
-				FlushCodeCache(RAMBaseHost + dst, size);
+			NativeBlockMoveTrap(r->a[0], r->a[1], (int32)r->d[0], true);
 			r->d[0] = 0;
 			break;
 		}

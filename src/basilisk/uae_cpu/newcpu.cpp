@@ -1744,6 +1744,12 @@ static const uae_u32 kOsEpilogueKeepA0 = 0x76;
 
 static uaecptr trap_vector_checked = 0;
 static bool trap_vector_native = false;
+#if CPU_NATIVE_BLOCK_MOVE && !defined(AOT_HOST_TEST)
+extern void NativeBlockMoveTrap(uint32 src, uint32 dst, int32 byte_count, bool flush_cache);
+static uaecptr bmove_vector_checked = 0;
+static uae_u32 bmove_vector_epoch = 0;
+static bool bmove_vector_native = false;
+#endif
 
 static __attribute__((noinline)) void native_trap_verify_vector(uaecptr vector)
 {
@@ -1777,6 +1783,26 @@ static ALWAYS_INLINE void aline_dispatch_os(uae_u32 opcode)
 #if CPU_NATIVE_QD_ACCEL
 	if (QuickDrawAccelTryTrap((uint16)opcode))
 		return;
+#endif
+#if CPU_NATIVE_BLOCK_MOVE && CPU_NATIVE_TRAP_DISPATCH && !defined(AOT_HOST_TEST)
+	if (unlikely((opcode & 0xFCFF) == 0xA02E) && likely(native_trap_dispatch_ok())) {
+		const uaecptr bmove_vec = get_long(0x04B8);
+		if (unlikely(bmove_vec != bmove_vector_checked || aot_flush_epoch != bmove_vector_epoch)) {
+			bmove_vector_checked = bmove_vec;
+			bmove_vector_epoch = aot_flush_epoch;
+			bmove_vector_native = NativeBlockMoveMatchesMacOs81(
+				[](uint32_t addr) -> uint16_t { return (uint16_t)AotOriginalWord(addr); },
+				bmove_vec, RAMSize);
+		}
+		if (likely(bmove_vector_native)) {
+			NativeBlockMoveTrap(m68k_areg(regs, 0), m68k_areg(regs, 1),
+			                    (int32)m68k_dreg(regs, 0), (opcode & 0x0200) == 0);
+			m68k_dreg(regs, 0) = 0;
+			SET_CZNV_ZN(1, 0);
+			m68k_incpc(2);
+			return;
+		}
+	}
 #endif
 #if CPU_NATIVE_TRAP_DISPATCH
 	if (likely(native_trap_dispatch_ok())) {
