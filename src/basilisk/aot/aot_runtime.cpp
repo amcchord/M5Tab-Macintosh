@@ -58,6 +58,9 @@ __attribute__((weak)) extern const AotImage aot_image = {
 extern void m68k_mull(uae_u32, uae_u32, uae_u16);
 
 static uaecptr aot_trap_vec_checked = 1u;
+DRAM_ATTR static const uae_u8 *cpusha_hlk_rom_base = NULL;
+DRAM_ATTR static uae_u32 cpusha_hlk_pc_off = ~0u;
+DRAM_ATTR static uae_u32 cpusha_hlk_ret_off = ~0u;
 
 static bool aot_trap_verify(void)
 {
@@ -417,6 +420,9 @@ void AotInstall(void)
 	aot_trap_vec_checked = 1u;
 	aot_trap_vec_cached = 1u;
 	aot_trap_vec_native = false;
+	cpusha_hlk_rom_base = NULL;
+	cpusha_hlk_pc_off = ~0u;
+	cpusha_hlk_ret_off = ~0u;
 	aot_installed = false;
 	aot_ram_enabled = false;
 	aot_bitmap_clear();
@@ -613,6 +619,9 @@ void AotCodeChangedRange(const uae_u8 *host, uae_u32 size)
 IRAM_ATTR
 void AotHandleCpusha(void)
 {
+	if (unlikely(!aot_ram_enabled)) {
+		return;
+	}
 	static const uae_u16 kHLockSeq[10] = {
 		0x08e8, 0x0007, 0xfff5, 0x0c38, 0x0004,
 		0x012f, 0x6606, 0x4eb0, 0x81e1, 0x06f4,
@@ -627,21 +636,6 @@ void AotHandleCpusha(void)
 		aot_cpusha_global++;
 		AotCodeChanged();
 		return;
-	}
-	const uae_u32 op0 = host_word(regs.pc_p);
-	if ((op0 & 0xff38u) != 0xf438u || (op0 & 0x0080u) == 0) {
-		aot_cpusha_global++;
-		AotCodeChanged();
-		return;
-	}
-	const uae_u32 op1 = host_word(regs.pc_p + 2);
-	if (op1 != 0x4e75u) {
-		uae_u16 orig1 = 0;
-		if (!aot_installed || !aot_lookup_original_entry((uae_u32)pc_off + 2u, &orig1) || orig1 != 0x4e75u) {
-			aot_cpusha_global++;
-			AotCodeChanged();
-			return;
-		}
 	}
 	const uaecptr sp = m68k_areg(regs, 7);
 	if (RAMBaseHost == NULL || RAMSize < 4 || sp > RAMSize - 4) {
@@ -661,17 +655,41 @@ void AotHandleCpusha(void)
 		AotCodeChanged();
 		return;
 	}
-	for (uae_u32 i = 0; i < 10u; ++i) {
-		const uae_u32 w_off = ret_off - 20u + 2u * i;
-		const uae_u32 w = host_word(ROMBaseHost + w_off);
-		if (w != kHLockSeq[i]) {
-			uae_u16 orig = 0;
-			if (!aot_installed || !aot_lookup_original_entry(w_off, &orig) || orig != kHLockSeq[i]) {
+	// Fast path: once this immutable ROM (pc_off, ret_off) pair has been verified
+	// as jCacheFlush called from _HLock, skip all 12 ROM word loads in PSRAM.
+	if (unlikely(cpusha_hlk_rom_base != ROMBaseHost ||
+	             cpusha_hlk_pc_off != (uae_u32)pc_off ||
+	             cpusha_hlk_ret_off != ret_off)) {
+		const uae_u32 op0 = host_word(regs.pc_p);
+		if ((op0 & 0xff38u) != 0xf438u || (op0 & 0x0080u) == 0) {
+			aot_cpusha_global++;
+			AotCodeChanged();
+			return;
+		}
+		const uae_u32 op1 = host_word(regs.pc_p + 2);
+		if (op1 != 0x4e75u) {
+			uae_u16 orig1 = 0;
+			if (!aot_installed || !aot_lookup_original_entry((uae_u32)pc_off + 2u, &orig1) || orig1 != 0x4e75u) {
 				aot_cpusha_global++;
 				AotCodeChanged();
 				return;
 			}
 		}
+		for (uae_u32 i = 0; i < 10u; ++i) {
+			const uae_u32 w_off = ret_off - 20u + 2u * i;
+			const uae_u32 w = host_word(ROMBaseHost + w_off);
+			if (w != kHLockSeq[i]) {
+				uae_u16 orig = 0;
+				if (!aot_installed || !aot_lookup_original_entry(w_off, &orig) || orig != kHLockSeq[i]) {
+					aot_cpusha_global++;
+					AotCodeChanged();
+					return;
+				}
+			}
+		}
+		cpusha_hlk_rom_base = ROMBaseHost;
+		cpusha_hlk_pc_off = (uae_u32)pc_off;
+		cpusha_hlk_ret_off = ret_off;
 	}
 	const uaecptr ptr = m68k_areg(regs, 0);
 	if (RAMSize < 12u || ptr < 12u || ptr >= RAMSize) {
