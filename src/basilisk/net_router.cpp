@@ -42,7 +42,12 @@
 
 // Packet queue size
 #define PACKET_QUEUE_SIZE    16
+#define PACKET_BUFFER_COUNT  (PACKET_QUEUE_SIZE + 2)
 #define MAX_PACKET_SIZE      1514
+
+// TCP handshake and TIME_WAIT timeouts (ms)
+#define TCP_CONNECT_TIMEOUT_MS  15000
+#define TCP_TIME_WAIT_MS        5000
 
 // ============================================================================
 // Global State
@@ -57,6 +62,9 @@ static uint32 macos_ip = MACOS_IP_ADDR;
 // IP identification counter
 static uint16 ip_ident = 1;
 
+// Monotonic TCP initial sequence number generator
+static uint32 tcp_isn = 1000;
+
 // Connection tracking table
 static net_conn_t connections[MAX_NET_CONNECTIONS];
 
@@ -65,6 +73,9 @@ static QueueHandle_t rx_packet_queue = nullptr;
 
 // Mutex for connection table
 static SemaphoreHandle_t conn_mutex = nullptr;
+
+// Spinlock protecting next_buffer index across Core 0 / Core 1 callers
+static portMUX_TYPE packet_buf_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // Packet buffer structure for queue
 typedef struct {
@@ -214,11 +225,12 @@ bool router_is_connected(void)
 // Connection Management
 // ============================================================================
 
-static net_conn_t *find_connection(int proto, uint16 local_port, uint16 remote_port)
+static net_conn_t *find_connection(int proto, uint32 remote_ip, uint16 local_port, uint16 remote_port)
 {
     for (int i = 0; i < MAX_NET_CONNECTIONS; i++) {
         if (connections[i].in_use &&
             connections[i].protocol == proto &&
+            connections[i].remote_ip == remote_ip &&
             connections[i].local_port == local_port &&
             connections[i].remote_port == remote_port) {
             return &connections[i];
@@ -283,15 +295,23 @@ void router_enqueue_packet(uint8 *packet, int len)
     if (rx_packet_queue == nullptr || packet_buffers == nullptr || len > MAX_PACKET_SIZE || len <= 0) {
         return;
     }
-    
-    // Get a buffer
+
+    // Avoid overwriting an unread ring-buffer slot if the queue is already full
+    if (uxQueueSpacesAvailable(rx_packet_queue) == 0) {
+        D(bug("[ROUTER] Packet queue full, dropping packet\n"));
+        return;
+    }
+
+    // Claim a ring-buffer slot safely across cores
+    portENTER_CRITICAL(&packet_buf_mux);
     packet_buffer_t *buf = &packet_buffers[next_buffer];
-    next_buffer = (next_buffer + 1) % PACKET_QUEUE_SIZE;
-    
+    next_buffer = (next_buffer + 1) % PACKET_BUFFER_COUNT;
+    portEXIT_CRITICAL(&packet_buf_mux);
+
     // Copy data
     memcpy(buf->data, packet, len);
     buf->len = len;
-    
+
     // Queue the buffer (non-blocking)
     if (xQueueSend(rx_packet_queue, &buf, 0) != pdTRUE) {
         D(bug("[ROUTER] Packet queue full, dropping packet\n"));
@@ -758,7 +778,7 @@ static void handle_udp(udp_pkt_t *udp, int len)
         return;
     }
     
-    net_conn_t *conn = find_connection(IPPROTO_UDP, src_port, dest_port);
+    net_conn_t *conn = find_connection(IPPROTO_UDP, dest_ip, src_port, dest_port);
     if (conn == nullptr) {
         // Refuse new connections when internal SRAM is low to protect SDIO driver
         size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
@@ -918,32 +938,109 @@ static void send_tcp_packet(net_conn_t *conn, uint8 flags, uint8 *data, int data
     free(pkt_buf);
 }
 
+// Forward in-order TCP payload bytes to the remote socket, suppressing
+// duplicates, trimming partial-overlap retransmissions, and ignoring
+// out-of-order future segments. Returns false if a fatal socket error occurred
+// and the connection was reset and freed.
+static bool tcp_process_incoming_data(net_conn_t *conn, uint32 seq,
+                                      uint8 *data, int data_len, bool *need_ack)
+{
+    if (data_len <= 0) {
+        return true;
+    }
+
+    int32 seq_diff = (int32)(seq - conn->seq_in);
+    uint8 *send_data = data;
+    int send_len = data_len;
+
+    if (seq_diff > 0) {
+        // Out-of-order future segment: ignore payload and send duplicate ACK
+        // for conn->seq_in so Open Transport retransmits cleanly.
+        D(bug("[ROUTER] TCP out-of-order: seq=%u expected=%u (diff=%d)\n",
+              seq, conn->seq_in, seq_diff));
+        *need_ack = true;
+        return true;
+    } else if (seq_diff < 0) {
+        // Retransmission (full or partial overlap)
+        uint32 overlap = conn->seq_in - seq;
+        if (overlap >= (uint32)data_len) {
+            // Pure duplicate: re-ACK without forwarding again
+            D(bug("[ROUTER] TCP duplicate segment: seq=%u len=%d expected=%u\n",
+                  seq, data_len, conn->seq_in));
+            *need_ack = true;
+            return true;
+        }
+        send_data = data + overlap;
+        send_len = data_len - (int)overlap;
+        D(bug("[ROUTER] TCP partial overlap: overlap=%u forwarding=%d\n",
+              overlap, send_len));
+    }
+
+    int sent = send(conn->socket_fd, send_data, send_len, 0);
+    if (sent > 0) {
+        conn->seq_in += (uint32)sent;
+        D(bug("[ROUTER] TCP sent %d/%d bytes to remote\n", sent, send_len));
+        *need_ack = true;
+        return true;
+    }
+
+    if (sent == 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        // Socket send buffer temporarily full: keep conn->seq_in unchanged and
+        // ACK current seq_in so Open Transport retransmits cleanly.
+        D(bug("[ROUTER] TCP send retryable (sent=%d errno=%d), seq_in=%u\n",
+              sent, errno, conn->seq_in));
+        *need_ack = true;
+        return true;
+    }
+
+    // Fatal socket error
+    D(bug("[ROUTER] TCP send failed: %d\n", errno));
+    send_tcp_packet(conn, TCP_FLAG_RST | TCP_FLAG_ACK, nullptr, 0);
+    free_connection(conn);
+    return false;
+}
+
 static void handle_tcp(tcp_pkt_t *tcp, int len)
 {
-    if (len < sizeof(tcp_pkt_t)) {
+    if (len < (int)sizeof(tcp_pkt_t)) {
         return;
     }
-    
+
+    int ip_hdr_len = (tcp->ip.ver_ihl & 0x0F) * 4;
+    if (ip_hdr_len != 20) {
+        return;
+    }
+
     uint16 src_port = net_ntohs(tcp->src_port);
     uint16 dest_port = net_ntohs(tcp->dest_port);
     uint32 dest_ip = net_ntohl(tcp->ip.dest);
     uint32 seq = net_ntohl(tcp->seq);
     uint32 ack = net_ntohl(tcp->ack);
     uint8 flags = tcp->flags;
-    
+
     int header_len = (tcp->data_off >> 4) * 4;
+    if (header_len < 20 || (int)sizeof(ip_hdr_t) + header_len > len) {
+        return;
+    }
+
+    int ip_total_len = net_ntohs(tcp->ip.total_len);
+    int max_ip_len = len - (int)sizeof(mac_hdr_t);
+    if (ip_total_len > max_ip_len) {
+        ip_total_len = max_ip_len;
+    }
+
     uint8 *data = (uint8 *)tcp + sizeof(ip_hdr_t) + header_len;
-    int data_len = net_ntohs(tcp->ip.total_len) - ((tcp->ip.ver_ihl & 0x0F) * 4) - header_len;
-    
+    int data_len = ip_total_len - ip_hdr_len - header_len;
+
     if (data_len < 0) data_len = 0;
-    
+
     D(bug("[ROUTER] TCP: %d -> %08X:%d, flags=%02X, seq=%u, ack=%u, data=%d\n",
           src_port, dest_ip, dest_port, flags, seq, ack, data_len));
-    
+
     // Handle RST
     if (flags & TCP_FLAG_RST) {
         if (xSemaphoreTake(conn_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            net_conn_t *conn = find_connection(IPPROTO_TCP, src_port, dest_port);
+            net_conn_t *conn = find_connection(IPPROTO_TCP, dest_ip, src_port, dest_port);
             if (conn != nullptr) {
                 D(bug("[ROUTER] TCP RST, closing connection\n"));
                 free_connection(conn);
@@ -952,15 +1049,24 @@ static void handle_tcp(tcp_pkt_t *tcp, int len)
         }
         return;
     }
-    
+
     if (xSemaphoreTake(conn_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
         return;
     }
-    
-    net_conn_t *conn = find_connection(IPPROTO_TCP, src_port, dest_port);
-    
+
+    net_conn_t *conn = find_connection(IPPROTO_TCP, dest_ip, src_port, dest_port);
+
+    // Allow immediate port reuse (e.g. LPR privileged source ports 721-731)
+    // when the previous connection is sitting in TIME_WAIT.
+    if ((flags & TCP_FLAG_SYN) && !(flags & TCP_FLAG_ACK) &&
+        conn != nullptr && conn->tcp_state == TCP_STATE_TIME_WAIT) {
+        D(bug("[ROUTER] Reusing port from TIME_WAIT connection\n"));
+        free_connection(conn);
+        conn = nullptr;
+    }
+
     // Handle SYN (new connection)
-    if ((flags & TCP_FLAG_SYN) && conn == nullptr) {
+    if ((flags & TCP_FLAG_SYN) && !(flags & TCP_FLAG_ACK) && conn == nullptr) {
         // Refuse new connections when internal SRAM is low to protect SDIO driver
         size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         if (internal_free < ROUTER_INTERNAL_HEAP_MIN) {
@@ -968,14 +1074,14 @@ static void handle_tcp(tcp_pkt_t *tcp, int len)
             D(bug("[ROUTER] Internal heap low (%u), refusing new TCP connection\n", internal_free));
             return;
         }
-        
+
         conn = alloc_connection();
         if (conn == nullptr) {
             xSemaphoreGive(conn_mutex);
             D(bug("[ROUTER] No free connections for TCP\n"));
             return;
         }
-        
+
         // Create TCP socket
         conn->socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (conn->socket_fd < 0) {
@@ -984,163 +1090,322 @@ static void handle_tcp(tcp_pkt_t *tcp, int len)
             D(bug("[ROUTER] Failed to create TCP socket\n"));
             return;
         }
-        
-        // Set non-blocking
+
+        // Set non-blocking and disable Nagle for interactive / LPR command handshakes
         int opt_flags = fcntl(conn->socket_fd, F_GETFL, 0);
         fcntl(conn->socket_fd, F_SETFL, opt_flags | O_NONBLOCK);
-        
+        int one = 1;
+        setsockopt(conn->socket_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        tcp_isn += 64000;
+        if (tcp_isn == 0) tcp_isn = 1;
+
         conn->protocol = IPPROTO_TCP;
         conn->local_ip = macos_ip;
         conn->remote_ip = dest_ip;
         conn->local_port = src_port;
         conn->remote_port = dest_port;
-        conn->tcp_state = TCP_STATE_LISTEN;
+        conn->tcp_state = TCP_STATE_SYN_SENT;
         conn->seq_in = seq + 1;
-        conn->seq_out = 1;  // Our initial sequence number
-        
+        conn->seq_out = tcp_isn;
+
         // Connect to remote host
         struct sockaddr_in dest_addr;
         memset(&dest_addr, 0, sizeof(dest_addr));
         dest_addr.sin_family = AF_INET;
         dest_addr.sin_port = net_htons(dest_port);
         dest_addr.sin_addr.s_addr = net_htonl(dest_ip);
-        
+
         int ret = connect(conn->socket_fd, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
-        if (ret < 0 && errno != EINPROGRESS) {
+        if (ret == 0) {
+            // Connected immediately
+            send_tcp_packet(conn, TCP_FLAG_SYN | TCP_FLAG_ACK, nullptr, 0);
+            conn->seq_out++;  // SYN consumes one sequence number
+            conn->tcp_state = TCP_STATE_SYN_RCVD;
+        } else if (errno == EINPROGRESS) {
+            // Stay in TCP_STATE_SYN_SENT until poll_tcp_connection() confirms
+            // connect() completion via select() + getsockopt(SO_ERROR).
+            conn->tcp_state = TCP_STATE_SYN_SENT;
+        } else {
             D(bug("[ROUTER] TCP connect failed: %d\n", errno));
+            conn->seq_out = 0;
+            send_tcp_packet(conn, TCP_FLAG_RST | TCP_FLAG_ACK, nullptr, 0);
             free_connection(conn);
-            xSemaphoreGive(conn_mutex);
-            return;
         }
-        
-        conn->tcp_state = TCP_STATE_SYN_SENT;
-        
-        // Send SYN+ACK to MacOS immediately (optimistic)
-        send_tcp_packet(conn, TCP_FLAG_SYN | TCP_FLAG_ACK, nullptr, 0);
-        conn->seq_out++;  // SYN consumes one sequence number
-        conn->tcp_state = TCP_STATE_SYN_RCVD;
-        
+
         xSemaphoreGive(conn_mutex);
         return;
     }
-    
+
     if (conn == nullptr) {
         xSemaphoreGive(conn_mutex);
         return;
     }
-    
-    conn->last_activity = xTaskGetTickCount() * portTICK_PERIOD_MS;
-    
+
+    // Do not refresh activity timer on retransmitted SYNs while connecting
+    if (conn->tcp_state != TCP_STATE_SYN_SENT) {
+        conn->last_activity = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    }
+
     // State machine
     switch (conn->tcp_state) {
+        case TCP_STATE_SYN_SENT:
+            // Non-blocking connect still pending; ignore duplicate SYNs.
+            break;
+
         case TCP_STATE_SYN_RCVD:
-            if (flags & TCP_FLAG_ACK) {
-                conn->tcp_state = TCP_STATE_ESTABLISHED;
-                D(bug("[ROUTER] TCP ESTABLISHED\n"));
-            }
-            break;
-            
-        case TCP_STATE_ESTABLISHED:
-            // Handle data
-            if (data_len > 0) {
-                // Send to remote host
-                int sent = send(conn->socket_fd, data, data_len, 0);
-                if (sent > 0) {
-                    conn->seq_in += sent;
-                    D(bug("[ROUTER] TCP sent %d bytes to remote\n", sent));
+            if ((flags & TCP_FLAG_SYN) && !(flags & TCP_FLAG_ACK)) {
+                // Retransmitted SYN: resend SYN+ACK with original ISN
+                if (seq + 1 == conn->seq_in) {
+                    uint32 saved_seq = conn->seq_out;
+                    conn->seq_out = saved_seq - 1;
+                    send_tcp_packet(conn, TCP_FLAG_SYN | TCP_FLAG_ACK, nullptr, 0);
+                    conn->seq_out = saved_seq;
                 }
-                // ACK the data
-                send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+                break;
             }
-            
-            // Handle FIN
+            if (!(flags & TCP_FLAG_ACK) || ack != conn->seq_out) {
+                break;
+            }
+            conn->tcp_state = TCP_STATE_ESTABLISHED;
+            D(bug("[ROUTER] TCP ESTABLISHED\n"));
+            /* fall through - process any piggybacked data or FIN */
+
+        case TCP_STATE_ESTABLISHED: {
+            bool need_ack = false;
+            if (!tcp_process_incoming_data(conn, seq, data, data_len, &need_ack)) {
+                break;
+            }
+
+            // Handle guest FIN only when in sequence (all preceding data accepted)
             if (flags & TCP_FLAG_FIN) {
-                conn->seq_in++;
+                if ((uint32)(seq + (uint32)data_len) == conn->seq_in) {
+                    conn->seq_in++;
+                    shutdown(conn->socket_fd, SHUT_WR);
+                    conn->tcp_state = TCP_STATE_CLOSE_WAIT;
+                    send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+                    D(bug("[ROUTER] TCP guest FIN -> CLOSE_WAIT\n"));
+                } else {
+                    // Out-of-order FIN or partial data send before FIN: re-ACK current seq_in
+                    send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+                }
+            } else if (need_ack) {
                 send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
-                shutdown(conn->socket_fd, SHUT_WR);
-                conn->tcp_state = TCP_STATE_CLOSE_WAIT;
-                
-                // Send our FIN
-                send_tcp_packet(conn, TCP_FLAG_FIN | TCP_FLAG_ACK, nullptr, 0);
-                conn->seq_out++;
-                conn->tcp_state = TCP_STATE_LAST_ACK;
             }
             break;
-            
+        }
+
         case TCP_STATE_CLOSE_WAIT:
-            // Waiting for MacOS to close
+            // Guest closed its write half; keep draining remote response in
+            // poll_tcp_connection() until remote closes. Re-ACK retransmitted FIN/data.
+            if ((flags & TCP_FLAG_FIN) || data_len > 0) {
+                send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+            }
             break;
-            
+
         case TCP_STATE_LAST_ACK:
-            if (flags & TCP_FLAG_ACK) {
+            if ((flags & TCP_FLAG_ACK) && ack == conn->seq_out) {
                 D(bug("[ROUTER] TCP closed\n"));
                 free_connection(conn);
+            } else if (flags & TCP_FLAG_FIN) {
+                // Retransmitted guest FIN: resend our FIN+ACK
+                uint32 saved_seq = conn->seq_out;
+                conn->seq_out = saved_seq - 1;
+                send_tcp_packet(conn, TCP_FLAG_FIN | TCP_FLAG_ACK, nullptr, 0);
+                conn->seq_out = saved_seq;
             }
             break;
-            
-        case TCP_STATE_FIN_WAIT_1:
-            if ((flags & TCP_FLAG_FIN) && (flags & TCP_FLAG_ACK)) {
+
+        case TCP_STATE_FIN_WAIT_1: {
+            bool need_ack = false;
+            if (!tcp_process_incoming_data(conn, seq, data, data_len, &need_ack)) {
+                break;
+            }
+            bool fin_acked = (flags & TCP_FLAG_ACK) && (ack == conn->seq_out);
+            bool got_fin = (flags & TCP_FLAG_FIN) &&
+                           (uint32)(seq + (uint32)data_len) == conn->seq_in;
+            if (got_fin && fin_acked) {
                 conn->seq_in++;
                 send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
                 conn->tcp_state = TCP_STATE_TIME_WAIT;
-            } else if (flags & TCP_FLAG_FIN) {
+                conn->timeout_ms = TCP_TIME_WAIT_MS;
+            } else if (got_fin) {
                 conn->seq_in++;
                 send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
                 conn->tcp_state = TCP_STATE_CLOSING;
-            } else if (flags & TCP_FLAG_ACK) {
+            } else if (fin_acked) {
+                if (need_ack || (flags & TCP_FLAG_FIN)) {
+                    send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+                }
                 conn->tcp_state = TCP_STATE_FIN_WAIT_2;
-            }
-            break;
-            
-        case TCP_STATE_FIN_WAIT_2:
-            if (flags & TCP_FLAG_FIN) {
-                conn->seq_in++;
+            } else if (need_ack || (flags & TCP_FLAG_FIN)) {
                 send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
-                conn->tcp_state = TCP_STATE_TIME_WAIT;
             }
             break;
-            
+        }
+
+        case TCP_STATE_FIN_WAIT_2: {
+            bool need_ack = false;
+            if (!tcp_process_incoming_data(conn, seq, data, data_len, &need_ack)) {
+                break;
+            }
+            if (flags & TCP_FLAG_FIN) {
+                if ((uint32)(seq + (uint32)data_len) == conn->seq_in) {
+                    conn->seq_in++;
+                    send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+                    conn->tcp_state = TCP_STATE_TIME_WAIT;
+                    conn->timeout_ms = TCP_TIME_WAIT_MS;
+                } else {
+                    send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+                }
+            } else if (need_ack) {
+                send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+            }
+            break;
+        }
+
         case TCP_STATE_CLOSING:
-            if (flags & TCP_FLAG_ACK) {
+            if ((flags & TCP_FLAG_ACK) && ack == conn->seq_out) {
                 conn->tcp_state = TCP_STATE_TIME_WAIT;
+                conn->timeout_ms = TCP_TIME_WAIT_MS;
+            } else if (flags & TCP_FLAG_FIN) {
+                send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
             }
             break;
-            
+
         case TCP_STATE_TIME_WAIT:
-            // Will be cleaned up by timeout
+            // Re-ACK retransmitted FIN; slot will be cleaned up after TCP_TIME_WAIT_MS
+            if (flags & TCP_FLAG_FIN) {
+                send_tcp_packet(conn, TCP_FLAG_ACK, nullptr, 0);
+            }
             break;
-            
+
         default:
             break;
     }
-    
+
     xSemaphoreGive(conn_mutex);
+}
+
+static void poll_tcp_connect(net_conn_t *conn)
+{
+    if (conn->socket_fd < 0) {
+        free_connection(conn);
+        return;
+    }
+
+    // Ensure queue has room for SYN+ACK or RST+ACK before consuming SO_ERROR
+    if (rx_packet_queue == nullptr || uxQueueSpacesAvailable(rx_packet_queue) == 0) {
+        return;
+    }
+
+    if (conn->socket_fd >= FD_SETSIZE) {
+        D(bug("[ROUTER] TCP socket fd %d >= FD_SETSIZE (%d)\n", conn->socket_fd, FD_SETSIZE));
+        conn->seq_out = 0;
+        send_tcp_packet(conn, TCP_FLAG_RST | TCP_FLAG_ACK, nullptr, 0);
+        free_connection(conn);
+        return;
+    }
+
+    fd_set wfds;
+    fd_set efds;
+    FD_ZERO(&wfds);
+    FD_ZERO(&efds);
+    FD_SET(conn->socket_fd, &wfds);
+    FD_SET(conn->socket_fd, &efds);
+
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+
+    int sel = select(conn->socket_fd + 1, nullptr, &wfds, &efds, &tv);
+    if (sel < 0) {
+        if (errno == EINTR) return;
+        D(bug("[ROUTER] TCP connect select error: %d\n", errno));
+        conn->seq_out = 0;
+        send_tcp_packet(conn, TCP_FLAG_RST | TCP_FLAG_ACK, nullptr, 0);
+        free_connection(conn);
+        return;
+    }
+
+    if (sel == 0) {
+        uint32 now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+        if ((now - conn->last_activity) > TCP_CONNECT_TIMEOUT_MS) {
+            D(bug("[ROUTER] TCP connect timed out\n"));
+            conn->seq_out = 0;
+            send_tcp_packet(conn, TCP_FLAG_RST | TCP_FLAG_ACK, nullptr, 0);
+            free_connection(conn);
+        }
+        return;
+    }
+
+    int so_err = 0;
+    socklen_t err_len = sizeof(so_err);
+    int gs = getsockopt(conn->socket_fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len);
+    if (gs < 0 || so_err != 0 || FD_ISSET(conn->socket_fd, &efds) || !FD_ISSET(conn->socket_fd, &wfds)) {
+        D(bug("[ROUTER] TCP connect failed: gs=%d so_err=%d\n", gs, so_err));
+        conn->seq_out = 0;
+        send_tcp_packet(conn, TCP_FLAG_RST | TCP_FLAG_ACK, nullptr, 0);
+        free_connection(conn);
+        return;
+    }
+
+    D(bug("[ROUTER] TCP connected to %08X:%d, sending SYN+ACK\n",
+          conn->remote_ip, conn->remote_port));
+    conn->last_activity = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    send_tcp_packet(conn, TCP_FLAG_SYN | TCP_FLAG_ACK, nullptr, 0);
+    conn->seq_out++;  // SYN consumes one sequence number
+    conn->tcp_state = TCP_STATE_SYN_RCVD;
 }
 
 static void poll_tcp_connection(net_conn_t *conn)
 {
     if (conn->socket_fd < 0) return;
+
+    if (conn->tcp_state == TCP_STATE_SYN_SENT) {
+        poll_tcp_connect(conn);
+        return;
+    }
+
     if (conn->tcp_state != TCP_STATE_ESTABLISHED &&
         conn->tcp_state != TCP_STATE_CLOSE_WAIT) return;
-    
+
+    // Backpressure: don't pull from lwIP when rx_packet_queue is nearly full,
+    // keeping headroom for control packets (ACK/SYN-ACK/FIN) and avoiding drops.
+    if (rx_packet_queue == nullptr || uxQueueSpacesAvailable(rx_packet_queue) < 2) {
+        return;
+    }
+
     uint8 recv_buf[MAX_SEGMENT_SIZE];
     int recv_len = recv(conn->socket_fd, recv_buf, sizeof(recv_buf), 0);
-    
+
     if (recv_len > 0) {
         D(bug("[ROUTER] TCP received %d bytes from remote\n", recv_len));
-        
+
         conn->last_activity = xTaskGetTickCount() * portTICK_PERIOD_MS;
-        
+
         // Send data to MacOS
         send_tcp_packet(conn, TCP_FLAG_ACK | TCP_FLAG_PSH, recv_buf, recv_len);
-        conn->seq_out += recv_len;
+        conn->seq_out += (uint32)recv_len;
     } else if (recv_len == 0) {
         // Remote closed
-        D(bug("[ROUTER] TCP remote closed\n"));
-        
+        D(bug("[ROUTER] TCP remote closed (state=%d)\n", conn->tcp_state));
+
+        conn->last_activity = xTaskGetTickCount() * portTICK_PERIOD_MS;
         send_tcp_packet(conn, TCP_FLAG_FIN | TCP_FLAG_ACK, nullptr, 0);
         conn->seq_out++;
-        conn->tcp_state = TCP_STATE_FIN_WAIT_1;
+        if (conn->tcp_state == TCP_STATE_CLOSE_WAIT) {
+            conn->tcp_state = TCP_STATE_LAST_ACK;
+        } else {
+            conn->tcp_state = TCP_STATE_FIN_WAIT_1;
+        }
+    } else {
+        int err = errno;
+        if (err != EAGAIN && err != EWOULDBLOCK && err != EINTR) {
+            D(bug("[ROUTER] TCP recv error: %d\n", err));
+            send_tcp_packet(conn, TCP_FLAG_RST | TCP_FLAG_ACK, nullptr, 0);
+            free_connection(conn);
+        }
     }
 }
 
@@ -1266,7 +1531,7 @@ bool router_init(void)
     }
     
     // Allocate packet buffers from PSRAM to keep internal SRAM free for SDIO
-    packet_buffers = (packet_buffer_t *)ps_malloc(PACKET_QUEUE_SIZE * sizeof(packet_buffer_t));
+    packet_buffers = (packet_buffer_t *)ps_malloc(PACKET_BUFFER_COUNT * sizeof(packet_buffer_t));
     if (packet_buffers == nullptr) {
         Serial.println("[ROUTER] Failed to allocate packet buffers in PSRAM");
         vSemaphoreDelete(conn_mutex);
@@ -1275,7 +1540,7 @@ bool router_init(void)
         rx_packet_queue = nullptr;
         return false;
     }
-    memset(packet_buffers, 0, PACKET_QUEUE_SIZE * sizeof(packet_buffer_t));
+    memset(packet_buffers, 0, PACKET_BUFFER_COUNT * sizeof(packet_buffer_t));
     next_buffer = 0;
     
     // Initialize connection table
