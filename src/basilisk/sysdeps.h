@@ -98,6 +98,16 @@ typedef char* caddr_t;
 // Time data type for timer emulation
 typedef uint64_t tm_time_t;
 
+// Use high-resolution one-shot esp_timer for Extended Time Manager on ESP32
+#if defined(ESP_PLATFORM)
+#ifndef PRECISE_TIMING
+#define PRECISE_TIMING 1
+#endif
+#ifndef PRECISE_TIMING_ESP32
+#define PRECISE_TIMING_ESP32 1
+#endif
+#endif
+
 /*
  * UAE CPU data types
  */
