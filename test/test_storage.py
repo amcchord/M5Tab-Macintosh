@@ -27,6 +27,9 @@ class StorageTests(unittest.TestCase):
                        cwd=ROOT, check=True)
         subprocess.run([*flags, "test/test_usb_disk.cpp", "-o", str(cls.work / "usb")],
                        cwd=ROOT, check=True)
+        subprocess.run([*flags, "-DDISK_IMAGE_HOST_TEST", "test/test_fat_extent_map.cpp",
+                        "-o", str(cls.work / "fat_extent")],
+                       cwd=ROOT, check=True)
 
     def test_usb_mode_exit_and_failed_start(self):
         includes = self.work / "usb-includes"
@@ -84,6 +87,10 @@ class StorageTests(unittest.TestCase):
 
     def test_multisector_usb_transfers(self):
         subprocess.run([self.work / "usb"], check=True)
+
+    def test_fat32_lba_extent_mapping(self):
+        proc = subprocess.run([self.work / "fat_extent"], capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
 
     def test_benchmark_detects_a_corrupt_readback_and_never_overwrites(self):
         reference, card_file = self.work / "reference", self.work / "card-file"
