@@ -71,6 +71,17 @@ class StorageTests(unittest.TestCase):
         data[513:513 + 993] = data[21:21 + 993]
         self.assertEqual(disk.read_bytes(), data)
 
+    def test_native_transfer_buffer_preallocation_and_sram_reserve(self):
+        disk = self.work / "prealloc.dsk"
+        disk.write_bytes(bytes(4096))
+        proc = subprocess.run([self.work / "image", disk, "preallocate_transfer"],
+                              capture_output=True, env={**os.environ, "TAB5_TEST_NATIVE": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        for rel in ("src/basilisk/uae_cpu/basilisk_glue.cpp", "src/basilisk/uae_cpu/memory.cpp"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("kMinInternalSramReserve = 192 * 1024;", text)
+            self.assertIn("kMinInternalSramReserve &&", text)
+
     def test_multisector_usb_transfers(self):
         subprocess.run([self.work / "usb"], check=True)
 
